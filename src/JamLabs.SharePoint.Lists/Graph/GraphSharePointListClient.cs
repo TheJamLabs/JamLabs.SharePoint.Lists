@@ -1,0 +1,195 @@
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using JamLabs.SharePoint.Lists.Mapping;
+using JamLabs.SharePoint.Lists.Options;
+
+namespace JamLabs.SharePoint.Lists.Graph;
+
+public sealed class GraphSharePointListClient : IGraphListClient
+{
+    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
+    private readonly IGraphAccessTokenProvider _accessTokenProvider;
+    private readonly HttpClient _httpClient;
+    private readonly SharePointListOptions _options;
+
+    public GraphSharePointListClient(
+        HttpClient httpClient,
+        SharePointListOptions options,
+        IGraphAccessTokenProvider accessTokenProvider)
+    {
+        _httpClient = httpClient;
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _accessTokenProvider = accessTokenProvider;
+    }
+
+    public async Task<IReadOnlyList<SharePointListItemDocument>> GetItemsAsync(CancellationToken cancellationToken)
+    {
+        var items = new List<SharePointListItemDocument>();
+        var requestUri = BuildItemsUri("?$expand=fields");
+
+        while (!string.IsNullOrWhiteSpace(requestUri))
+        {
+            using var request = await CreateRequestAsync(
+                HttpMethod.Get,
+                requestUri,
+                cancellationToken).ConfigureAwait(false);
+
+            using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            var payload = await EnsureSuccessAndReadAsync(response, cancellationToken).ConfigureAwait(false);
+            var envelope = JsonSerializer.Deserialize<GraphItemsEnvelope>(payload, SerializerOptions) ?? new GraphItemsEnvelope();
+
+            items.AddRange(envelope.Value.Select(ToDocument));
+            requestUri = envelope.NextLink;
+        }
+
+        return items;
+    }
+
+    public async Task<SharePointListItemDocument> UpsertAsync(SharePointListItemDocument item, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+
+        if (string.IsNullOrWhiteSpace(item.ItemId))
+        {
+            var createPayload = JsonSerializer.Serialize(new GraphCreateItemRequest(item.Fields), SerializerOptions);
+            using var createRequest = await CreateRequestAsync(
+                HttpMethod.Post,
+                BuildItemsUri(),
+                cancellationToken,
+                createPayload).ConfigureAwait(false);
+
+            using var createResponse = await _httpClient.SendAsync(createRequest, cancellationToken).ConfigureAwait(false);
+            var createBody = await EnsureSuccessAndReadAsync(createResponse, cancellationToken).ConfigureAwait(false);
+            var created = JsonSerializer.Deserialize<GraphItemDto>(createBody, SerializerOptions)
+                ?? throw new InvalidOperationException("Graph create response did not include an item payload.");
+            return ToDocument(created);
+        }
+
+        var updatePayload = JsonSerializer.Serialize(item.Fields, SerializerOptions);
+        using var patchRequest = await CreateRequestAsync(
+            HttpMethod.Patch,
+            BuildItemFieldsUri(item.ItemId),
+            cancellationToken,
+            updatePayload).ConfigureAwait(false);
+
+        using var patchResponse = await _httpClient.SendAsync(patchRequest, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAndReadAsync(patchResponse, cancellationToken).ConfigureAwait(false);
+
+        using var fetchRequest = await CreateRequestAsync(
+            HttpMethod.Get,
+            BuildItemUri(item.ItemId, "?$expand=fields"),
+            cancellationToken).ConfigureAwait(false);
+
+        using var fetchResponse = await _httpClient.SendAsync(fetchRequest, cancellationToken).ConfigureAwait(false);
+        var fetchBody = await EnsureSuccessAndReadAsync(fetchResponse, cancellationToken).ConfigureAwait(false);
+        var fetched = JsonSerializer.Deserialize<GraphItemDto>(fetchBody, SerializerOptions)
+            ?? throw new InvalidOperationException("Graph fetch response did not include an item payload.");
+        return ToDocument(fetched);
+    }
+
+    public async Task DeleteAsync(string itemId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            throw new ArgumentException("Item ID is required for delete operations.", nameof(itemId));
+        }
+
+        using var request = await CreateRequestAsync(HttpMethod.Delete, BuildItemUri(itemId), cancellationToken).ConfigureAwait(false);
+        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAndReadAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<HttpRequestMessage> CreateRequestAsync(
+        HttpMethod method,
+        string requestUri,
+        CancellationToken cancellationToken,
+        string? content = null)
+    {
+        var request = new HttpRequestMessage(method, BuildRequestUri(requestUri));
+        var accessToken = await _accessTokenProvider.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+        if (content is not null)
+        {
+            request.Content = new StringContent(content, Encoding.UTF8, "application/json");
+        }
+
+        return request;
+    }
+
+    private Uri BuildRequestUri(string requestUri)
+    {
+        if (Uri.TryCreate(requestUri, UriKind.Absolute, out var absoluteUri))
+        {
+            return absoluteUri;
+        }
+
+        return new Uri(new Uri(_options.BaseUrl.TrimEnd('/') + "/"), requestUri.TrimStart('/'));
+    }
+
+    private static async Task<string> EnsureSuccessAndReadAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        var payload = response.Content is null
+            ? string.Empty
+            : await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+        if (response.IsSuccessStatusCode)
+        {
+            return payload;
+        }
+
+        throw new HttpRequestException(
+            $"Graph request failed with {(int)response.StatusCode} ({response.ReasonPhrase}). Payload: {payload}",
+            null,
+            response.StatusCode);
+    }
+
+    private string BuildItemsUri(string? query = null) =>
+        $"sites/{Uri.EscapeDataString(_options.SiteId)}/lists/{Uri.EscapeDataString(_options.ListId)}/items{query}";
+
+    private string BuildItemUri(string itemId, string? query = null) =>
+        $"sites/{Uri.EscapeDataString(_options.SiteId)}/lists/{Uri.EscapeDataString(_options.ListId)}/items/{Uri.EscapeDataString(itemId)}{query}";
+
+    private string BuildItemFieldsUri(string itemId) =>
+        $"sites/{Uri.EscapeDataString(_options.SiteId)}/lists/{Uri.EscapeDataString(_options.ListId)}/items/{Uri.EscapeDataString(itemId)}/fields";
+
+    private static SharePointListItemDocument ToDocument(GraphItemDto item)
+    {
+        var fields = item.Fields?.ToDictionary(
+            pair => pair.Key,
+            pair => (object?)pair.Value.Clone(),
+            StringComparer.OrdinalIgnoreCase) ?? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+
+        return new SharePointListItemDocument(item.Id, item.ETag, item.LastModifiedDateTime, fields);
+    }
+
+    private sealed record GraphCreateItemRequest(
+        [property: JsonPropertyName("fields")] IReadOnlyDictionary<string, object?> Fields);
+
+    private sealed class GraphItemsEnvelope
+    {
+        [JsonPropertyName("@odata.nextLink")]
+        public string? NextLink { get; init; }
+
+        [JsonPropertyName("value")]
+        public List<GraphItemDto> Value { get; init; } = new();
+    }
+
+    private sealed class GraphItemDto
+    {
+        [JsonPropertyName("id")]
+        public string? Id { get; init; }
+
+        [JsonPropertyName("eTag")]
+        public string? ETag { get; init; }
+
+        [JsonPropertyName("lastModifiedDateTime")]
+        public DateTimeOffset? LastModifiedDateTime { get; init; }
+
+        [JsonPropertyName("fields")]
+        public Dictionary<string, JsonElement>? Fields { get; init; }
+    }
+}

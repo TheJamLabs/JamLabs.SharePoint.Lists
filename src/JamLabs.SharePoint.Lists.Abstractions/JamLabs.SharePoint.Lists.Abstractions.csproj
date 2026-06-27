@@ -1,0 +1,9 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Contracts, attributes, and sync primitives for JamLabs SharePoint list-backed applications.</Description>
+    <PackageId>JamLabs.SharePoint.Lists.Abstractions</PackageId>
+  </PropertyGroup>
+</Project>

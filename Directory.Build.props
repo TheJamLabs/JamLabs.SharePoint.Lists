@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+    <Authors>JamLabs</Authors>
+    <Company>JamLabs</Company>
+    <RepositoryUrl>https://github.com/Dostoy1024/JamLabs.SharePoint.Lists</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/Dostoy1024/JamLabs.SharePoint.Lists</PackageProjectUrl>
+    <PackageTags>sharepoint;sharepoint-online;graph;lists;sync</PackageTags>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(IsTestProject)' == 'true'">
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+</Project>
