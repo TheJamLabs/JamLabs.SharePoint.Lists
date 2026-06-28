@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using JamLabs.SharePoint.Lists.Diagnostics;
 using JamLabs.SharePoint.Lists.Mapping;
 using JamLabs.SharePoint.Lists.Options;
 
@@ -12,16 +14,22 @@ public sealed class GraphSharePointListClient : IGraphListClient
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
     private readonly IGraphAccessTokenProvider _accessTokenProvider;
     private readonly HttpClient _httpClient;
+    private readonly IMetricsEmitter _metricsEmitter;
     private readonly SharePointListOptions _options;
+    private readonly string _organizationKey;
 
     public GraphSharePointListClient(
         HttpClient httpClient,
         SharePointListOptions options,
-        IGraphAccessTokenProvider accessTokenProvider)
+        string organizationKey,
+        IGraphAccessTokenProvider accessTokenProvider,
+        IMetricsEmitter metricsEmitter)
     {
         _httpClient = httpClient;
         _options = options ?? throw new ArgumentNullException(nameof(options));
+        _organizationKey = organizationKey;
         _accessTokenProvider = accessTokenProvider;
+        _metricsEmitter = metricsEmitter;
     }
 
     public async Task<IReadOnlyList<SharePointListItemDocument>> GetItemsAsync(CancellationToken cancellationToken)
@@ -36,8 +44,7 @@ public sealed class GraphSharePointListClient : IGraphListClient
                 requestUri,
                 cancellationToken).ConfigureAwait(false);
 
-            using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            var payload = await EnsureSuccessAndReadAsync(response, cancellationToken).ConfigureAwait(false);
+            var payload = await SendAndReadAsync(request, "graph.list.read.page", cancellationToken).ConfigureAwait(false);
             var envelope = JsonSerializer.Deserialize<GraphItemsEnvelope>(payload, SerializerOptions) ?? new GraphItemsEnvelope();
 
             items.AddRange(envelope.Value.Select(ToDocument));
@@ -60,8 +67,7 @@ public sealed class GraphSharePointListClient : IGraphListClient
                 cancellationToken,
                 createPayload).ConfigureAwait(false);
 
-            using var createResponse = await _httpClient.SendAsync(createRequest, cancellationToken).ConfigureAwait(false);
-            var createBody = await EnsureSuccessAndReadAsync(createResponse, cancellationToken).ConfigureAwait(false);
+            var createBody = await SendAndReadAsync(createRequest, "graph.list.create-item", cancellationToken).ConfigureAwait(false);
             var created = JsonSerializer.Deserialize<GraphItemDto>(createBody, SerializerOptions)
                 ?? throw new InvalidOperationException("Graph create response did not include an item payload.");
             return ToDocument(created);
@@ -74,16 +80,14 @@ public sealed class GraphSharePointListClient : IGraphListClient
             cancellationToken,
             updatePayload).ConfigureAwait(false);
 
-        using var patchResponse = await _httpClient.SendAsync(patchRequest, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAndReadAsync(patchResponse, cancellationToken).ConfigureAwait(false);
+        await SendAndReadAsync(patchRequest, "graph.list.update-item", cancellationToken).ConfigureAwait(false);
 
         using var fetchRequest = await CreateRequestAsync(
             HttpMethod.Get,
             BuildItemUri(item.ItemId, "?$expand=fields"),
             cancellationToken).ConfigureAwait(false);
 
-        using var fetchResponse = await _httpClient.SendAsync(fetchRequest, cancellationToken).ConfigureAwait(false);
-        var fetchBody = await EnsureSuccessAndReadAsync(fetchResponse, cancellationToken).ConfigureAwait(false);
+        var fetchBody = await SendAndReadAsync(fetchRequest, "graph.list.fetch-item", cancellationToken).ConfigureAwait(false);
         var fetched = JsonSerializer.Deserialize<GraphItemDto>(fetchBody, SerializerOptions)
             ?? throw new InvalidOperationException("Graph fetch response did not include an item payload.");
         return ToDocument(fetched);
@@ -97,8 +101,7 @@ public sealed class GraphSharePointListClient : IGraphListClient
         }
 
         using var request = await CreateRequestAsync(HttpMethod.Delete, BuildItemUri(itemId), cancellationToken).ConfigureAwait(false);
-        using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAndReadAsync(response, cancellationToken).ConfigureAwait(false);
+        await SendAndReadAsync(request, "graph.list.delete-item", cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<HttpRequestMessage> CreateRequestAsync(
@@ -145,6 +148,44 @@ public sealed class GraphSharePointListClient : IGraphListClient
             $"Graph request failed with {(int)response.StatusCode} ({response.ReasonPhrase}). Payload: {payload}",
             null,
             response.StatusCode);
+    }
+
+    private async Task<string> SendAndReadAsync(
+        HttpRequestMessage request,
+        string operationName,
+        CancellationToken cancellationToken)
+    {
+        var start = Stopwatch.GetTimestamp();
+
+        try
+        {
+            using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            var payload = await EnsureSuccessAndReadAsync(response, cancellationToken).ConfigureAwait(false);
+            await _metricsEmitter.EmitGraphRequestAsync(
+                new GraphRequestMetric(
+                    operationName,
+                    _organizationKey,
+                    _options.SiteId,
+                    _options.ListId,
+                    Stopwatch.GetElapsedTime(start),
+                    Succeeded: true),
+                cancellationToken).ConfigureAwait(false);
+            return payload;
+        }
+        catch (HttpRequestException ex)
+        {
+            await _metricsEmitter.EmitGraphRequestAsync(
+                new GraphRequestMetric(
+                    operationName,
+                    _organizationKey,
+                    _options.SiteId,
+                    _options.ListId,
+                    Stopwatch.GetElapsedTime(start),
+                    Succeeded: false,
+                    FrameworkErrorClassifier.Classify(ex)),
+                cancellationToken).ConfigureAwait(false);
+            throw;
+        }
     }
 
     private string BuildItemsUri(string? query = null) =>

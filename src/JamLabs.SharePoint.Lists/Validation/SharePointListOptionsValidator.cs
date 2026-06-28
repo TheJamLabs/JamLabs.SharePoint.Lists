@@ -31,10 +31,22 @@ public sealed class SharePointListOptionsValidator : IValidateOptions<SharePoint
 
         var hasSecret = !string.IsNullOrWhiteSpace(options.ClientSecret);
         var hasCertificate = !string.IsNullOrWhiteSpace(options.CertificateThumbprint);
+        var hasManagedIdentity = options.UseManagedIdentity;
+        var credentialModeCount = (hasSecret ? 1 : 0) + (hasCertificate ? 1 : 0) + (hasManagedIdentity ? 1 : 0);
 
-        if (hasSecret == hasCertificate)
+        if (credentialModeCount != 1)
         {
-            failures.Add("Configure exactly one credential source: ClientSecret or CertificateThumbprint.");
+            failures.Add("Configure exactly one credential source: ClientSecret, CertificateThumbprint, or UseManagedIdentity.");
+        }
+
+        if (hasManagedIdentity && !string.IsNullOrWhiteSpace(options.ClientSecret))
+        {
+            failures.Add("UseManagedIdentity cannot be combined with ClientSecret.");
+        }
+
+        if (hasManagedIdentity && !string.IsNullOrWhiteSpace(options.CertificateThumbprint))
+        {
+            failures.Add("UseManagedIdentity cannot be combined with CertificateThumbprint.");
         }
 
         if (options.ExpirationWarningDays <= 0)

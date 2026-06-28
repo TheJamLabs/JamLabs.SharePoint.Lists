@@ -68,6 +68,34 @@ var repositoryFactory = provider.GetRequiredService<ISharePointListRepositoryFac
 var orgARepository = repositoryFactory.Create<CustomerListItem>("org-a");
 ```
 
+For multi-list systems under one org, register typed list bindings once and resolve by `(organizationKey, modelType)`:
+
+```csharp
+services.AddJamLabsSharePointLists(builder =>
+{
+    builder.AddOrganization("org-a", options =>
+    {
+        options.TenantId = "<tenant-a>";
+        options.ClientId = "<client-a>";
+        options.SiteId = "<site-a>";
+        options.ListId = "<fallback-default-list>";
+        options.ClientSecret = "<secret-a>";
+    }, isDefault: true);
+
+    builder.AddTypedList<CustomerListItem>("org-a", "<customers-list-id>");
+    builder.AddTypedList<AuditListItem>("org-a", "<audits-list-id>");
+});
+
+var customers = repositoryFactory.Create<CustomerListItem>("org-a"); // uses typed binding
+var audits = repositoryFactory.Create<AuditListItem>("org-a"); // uses typed binding
+```
+
+For advanced tenancy routing, override list ID per call:
+
+```csharp
+var tenantScopedRepo = repositoryFactory.Create<CustomerListItem>("org-a", "<override-list-id>");
+```
+
 ```csharp
 [SharePointList("Customers")]
 public sealed class CustomerListItem
@@ -104,6 +132,39 @@ Delete propagation is opt-in through `SyncOptions<T>` because list mirroring and
 - `EntraApplicationConfigurationValidator` surfaces configuration and expiry issues early, per org or across all orgs.
 - `ExpirationMonitor` produces warnings before secrets or certificates expire, per org or across all orgs.
 - `IndexRecommendationService` highlights non-indexed fields that are hot in filter/sort workloads.
+- `IDiagnosticsEmitter` emits structured operation diagnostics (operation, org, site/list, model, duration, result).
+- `IMetricsEmitter` provides hooks for Graph request latency/failures, provisioning drift counts, and migration outcomes.
+
+## Permissions orchestration
+
+- `IPermissionValidator` supports both read-only validation and apply-and-validate modes.
+- In `ApplyAndValidate`, the default Graph validator attempts app principal assignment for missing site/list scopes, then revalidates final state.
+- Outcomes are explicit (`Granted`, `Missing`, `Partial`, `Conflict`) and include assignment status.
+
+## Versioning and compatibility policy
+
+- The package follows semantic versioning (SemVer).
+- `MAJOR` releases may include breaking API/behavior changes and require migration review.
+- `MINOR` releases add backward-compatible features and extension points.
+- `PATCH` releases are backward-compatible fixes only.
+- Public interfaces in `JamLabs.SharePoint.Lists.Abstractions` are the stability boundary for integrators.
+- Destructive schema operations remain opt-in through explicit migration approval policies; defaults remain non-destructive.
+
+## Framework readiness test matrix
+
+- **Unit coverage:** metadata-to-schema mapping, schema diff generation, migration ordering/planning, index drift detection, credential mode validation.
+- **Graph operation coverage:** list item pagination, create/update/delete request flows, permission validation probes and assignment flow behavior.
+- **Regression coverage:** multi-org routing, typed multi-list routing by `(organizationKey, modelType)`, explicit list override routing, credential parity across secret/certificate/managed identity.
+
+## SafeCheck completion mapping
+
+The framework is ready for SafeCheck bridge removal when consumer integration passes with these framework capabilities enabled:
+
+- Declarative schema + index metadata reconciled via `IProvisioningOrchestrator` (`ValidateOnly` in production, `ApplyNonBreaking` in controlled environments).
+- Typed repository registrations for all SafeCheck aggregates using `AddTypedList<TModel>` (no one-org-per-list workaround required).
+- Permission validation and apply-and-validate orchestration available through `IPermissionValidator`.
+- Migration execution/history + destructive approval policy available through `IMigrationExecutor` and `IMigrationApprovalPolicy`.
+- No SafeCheck-specific Graph schema management or provisioning bridge required in runtime startup path.
 
 ## Build
 

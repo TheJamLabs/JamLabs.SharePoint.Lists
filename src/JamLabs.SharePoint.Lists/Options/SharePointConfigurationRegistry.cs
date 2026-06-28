@@ -6,6 +6,7 @@ namespace JamLabs.SharePoint.Lists.Options;
 public sealed class SharePointConfigurationRegistry : ISharePointConfigurationRegistry
 {
     private readonly IReadOnlyDictionary<string, SharePointListOptions> _organizations;
+    private readonly IReadOnlyDictionary<string, IReadOnlyDictionary<string, SharePointTypedListBinding>> _typedListBindings;
 
     public SharePointConfigurationRegistry(
         SharePointConfigurationSet configurationSet,
@@ -30,6 +31,7 @@ public sealed class SharePointConfigurationRegistry : ISharePointConfigurationRe
         }
 
         _organizations = validatedOrganizations;
+        _typedListBindings = configurationSet.TypedListBindings;
         DefaultOrganizationKey = configurationSet.DefaultOrganizationKey;
     }
 
@@ -70,5 +72,39 @@ public sealed class SharePointConfigurationRegistry : ISharePointConfigurationRe
         }
 
         return _organizations.TryGetValue(organizationKey, out options!);
+    }
+
+    public string GetListIdForModel(string organizationKey, Type modelType)
+    {
+        if (TryGetTypedListBinding(organizationKey, modelType, out var binding))
+        {
+            return binding.ListId;
+        }
+
+        return Get(organizationKey).ListId;
+    }
+
+    public bool TryGetTypedListBinding(string organizationKey, Type modelType, out SharePointTypedListBinding binding)
+    {
+        if (string.IsNullOrWhiteSpace(organizationKey))
+        {
+            binding = default!;
+            return false;
+        }
+
+        var modelTypeName = modelType.FullName;
+        if (string.IsNullOrWhiteSpace(modelTypeName))
+        {
+            binding = default!;
+            return false;
+        }
+
+        if (!_typedListBindings.TryGetValue(organizationKey, out var orgBindings))
+        {
+            binding = default!;
+            return false;
+        }
+
+        return orgBindings.TryGetValue(modelTypeName, out binding!);
     }
 }
