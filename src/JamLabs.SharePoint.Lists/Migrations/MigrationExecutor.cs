@@ -1,5 +1,7 @@
 using JamLabs.SharePoint.Lists.Migrations;
 using JamLabs.SharePoint.Lists.Diagnostics;
+using JamLabs.SharePoint.Lists.Coordination;
+using JamLabs.SharePoint.Lists.Status;
 
 namespace JamLabs.SharePoint.Lists.Migrations;
 
@@ -8,15 +10,21 @@ public sealed class MigrationExecutor : IMigrationExecutor
     private readonly IMigrationApprovalPolicy _approvalPolicy;
     private readonly IMigrationHistoryStore _historyStore;
     private readonly IMetricsEmitter _metricsEmitter;
+    private readonly IDistributedLockProvider _lockProvider;
+    private readonly IOperationalStatusStore _statusStore;
 
     public MigrationExecutor(
         IMigrationApprovalPolicy approvalPolicy,
         IMigrationHistoryStore historyStore,
-        IMetricsEmitter metricsEmitter)
+        IMetricsEmitter metricsEmitter,
+        IDistributedLockProvider? lockProvider = null,
+        IOperationalStatusStore? statusStore = null)
     {
         _approvalPolicy = approvalPolicy;
         _historyStore = historyStore;
         _metricsEmitter = metricsEmitter;
+        _lockProvider = lockProvider ?? new NoOpDistributedLockProvider();
+        _statusStore = statusStore ?? new InMemoryOperationalStatusStore();
     }
 
     public async Task<MigrationExecutionResult> ExecuteAsync(
@@ -43,6 +51,30 @@ public sealed class MigrationExecutor : IMigrationExecutor
         }
 
         ValidateStepShape(steps);
+
+        await using var lockHandle = await _lockProvider
+            .AcquireAsync(
+                new DistributedLockRequest(
+                    context.OrganizationKey,
+                    context.ListName,
+                    "migration.execute",
+                    TimeSpan.FromSeconds(30),
+                    TimeSpan.FromMilliseconds(250)),
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (lockHandle.Outcome != DistributedLockOutcome.Acquired)
+        {
+            return new MigrationExecutionResult(
+                context.OrganizationKey,
+                context.ListName,
+                context.CurrentVersion ?? "unversioned",
+                context.TargetVersion,
+                Succeeded: false,
+                Steps: Array.Empty<MigrationStepResult>(),
+                RollbackGuidance: "No rollback actions were executed.",
+                Warnings: new[] { lockHandle.Message ?? "Migration skipped because lock acquisition failed." },
+                Errors: new[] { "Distributed lock acquisition failed." });
+        }
 
         var orderedSteps = steps.OrderBy(step => step.Order).ToArray();
         var warnings = new List<string>();
@@ -136,6 +168,14 @@ public sealed class MigrationExecutor : IMigrationExecutor
                 result.Succeeded,
                 ExecutedSteps: result.Steps.Count(step => step.Succeeded),
                 FailedSteps: result.Steps.Count(step => !step.Succeeded)),
+            cancellationToken).ConfigureAwait(false);
+
+        await _statusStore.RecordMigrationAsync(
+            context.OrganizationKey,
+            context.ListName,
+            context.TargetVersion,
+            result.Succeeded,
+            DateTimeOffset.UtcNow,
             cancellationToken).ConfigureAwait(false);
 
         return result;

@@ -52,6 +52,23 @@ public sealed record MigrationExecutionResult(
     IReadOnlyList<string> Warnings,
     IReadOnlyList<string> Errors);
 
+public sealed record MigrationHistoryRetentionPolicy(
+    int MaxEntriesPerScope = 500,
+    int? MaxAgeDays = null);
+
+public sealed record MigrationPlanDefinition(
+    string ListName,
+    string ModelName,
+    string FromVersion,
+    string ToVersion,
+    IReadOnlyList<SchemaMigrationStep> Steps);
+
+public sealed record ResolvedMigrationPlan(
+    string? CurrentVersion,
+    string TargetVersion,
+    IReadOnlyList<string> VersionPath,
+    IReadOnlyList<SchemaMigrationStep> Steps);
+
 public interface IMigrationApprovalPolicy
 {
     ValueTask<bool> ApproveAsync(
@@ -68,9 +85,40 @@ public interface IMigrationExecutor
         CancellationToken cancellationToken);
 }
 
+public interface IMigrationPlanRegistry
+{
+    void Register(MigrationPlanDefinition definition);
+
+    IReadOnlyList<MigrationPlanDefinition> GetDefinitions(string listName, string modelName);
+}
+
+public interface IMigrationPlanResolver
+{
+    ResolvedMigrationPlan Resolve(
+        string listName,
+        string modelName,
+        string? currentVersion,
+        string targetVersion);
+}
+
+public interface IMigrationTargetExecutor
+{
+    Task<MigrationExecutionResult> ExecuteToTargetAsync(
+        string organizationKey,
+        string listName,
+        string modelName,
+        string targetVersion,
+        CancellationToken cancellationToken);
+}
+
 public interface IMigrationHistoryStore
 {
     Task<IReadOnlyList<MigrationHistoryEntry>> GetHistoryAsync(
+        string organizationKey,
+        string listName,
+        CancellationToken cancellationToken);
+
+    Task<MigrationHistoryEntry?> GetLatestSuccessfulAsync(
         string organizationKey,
         string listName,
         CancellationToken cancellationToken);

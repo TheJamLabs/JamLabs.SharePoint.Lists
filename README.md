@@ -138,8 +138,15 @@ Delete propagation is opt-in through `SyncOptions<T>` because list mirroring and
 ## Permissions orchestration
 
 - `IPermissionValidator` supports both read-only validation and apply-and-validate modes.
+- `IAggregatePermissionValidator` validates all typed list bindings (or explicit list targets) in one call and returns per-list outcomes.
 - In `ApplyAndValidate`, the default Graph validator attempts app principal assignment for missing site/list scopes, then revalidates final state.
 - Outcomes are explicit (`Granted`, `Missing`, `Partial`, `Conflict`) and include assignment status.
+
+## Startup coordination and status reporting
+
+- `IDistributedLockProvider` coordinates reconcile/migration startup work across instances.
+- Default lock provider is `FileDistributedLockProvider`; switch to Graph-backed locking with `UseGraphDistributedLockProvider()`.
+- `IOperationalStatusReporter` exposes per-org/list operational summaries (last reconcile, drift count, permission outcome, migration version/result).
 
 ## Versioning and compatibility policy
 
@@ -164,6 +171,7 @@ The framework is ready for SafeCheck bridge removal when consumer integration pa
 - Typed repository registrations for all SafeCheck aggregates using `AddTypedList<TModel>` (no one-org-per-list workaround required).
 - Permission validation and apply-and-validate orchestration available through `IPermissionValidator`.
 - Migration execution/history + destructive approval policy available through `IMigrationExecutor` and `IMigrationApprovalPolicy`.
+- Distributed startup coordination and operational status reporting available through `IDistributedLockProvider` and `IOperationalStatusReporter`.
 - No SafeCheck-specific Graph schema management or provisioning bridge required in runtime startup path.
 
 ## Build

@@ -1,5 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using JamLabs.SharePoint.Lists.Diagnostics;
+using JamLabs.SharePoint.Lists.Coordination;
 using JamLabs.SharePoint.Lists.Graph;
 using JamLabs.SharePoint.Lists.Mapping;
 using JamLabs.SharePoint.Lists.Metadata;
@@ -10,6 +12,7 @@ using JamLabs.SharePoint.Lists.Permissions;
 using JamLabs.SharePoint.Lists.Provisioning;
 using JamLabs.SharePoint.Lists.Recommendations;
 using JamLabs.SharePoint.Lists.Repositories;
+using JamLabs.SharePoint.Lists.Status;
 using JamLabs.SharePoint.Lists.Validation;
 
 namespace JamLabs.SharePoint.Lists;
@@ -56,10 +59,23 @@ public static class DependencyInjection
         services.AddSingleton<Sync.SharePointSyncEngine>();
         services.AddSingleton<IDiagnosticsEmitter, StructuredLoggerDiagnosticsEmitter>();
         services.AddSingleton<IMetricsEmitter, NoOpMetricsEmitter>();
+        services.AddSingleton(new FileDistributedLockProviderOptions());
+        services.AddSingleton(new GraphDistributedLockProviderOptions());
+        services.AddSingleton<GraphDistributedLockProvider>();
+        services.AddSingleton<IDistributedLockProvider, FileDistributedLockProvider>();
+        services.AddSingleton<IOperationalStatusStore, InMemoryOperationalStatusStore>();
+        services.AddSingleton<IOperationalStatusReporter>(provider => provider.GetRequiredService<IOperationalStatusStore>());
         services.AddSingleton<IPermissionValidator, GraphPermissionValidator>();
+        services.AddSingleton<IAggregatePermissionValidator>(provider => (GraphPermissionValidator)provider.GetRequiredService<IPermissionValidator>());
         services.AddSingleton<IMigrationApprovalPolicy, DenyDestructiveMigrationApprovalPolicy>();
-        services.AddSingleton<IMigrationHistoryStore, InMemoryMigrationHistoryStore>();
+        services.AddSingleton(new FileMigrationHistoryStoreOptions());
+        services.AddSingleton(new GraphMigrationHistoryStoreOptions());
+        services.AddSingleton<GraphMigrationHistoryStore>();
+        services.AddSingleton<IMigrationHistoryStore, FileMigrationHistoryStore>();
         services.AddSingleton<IMigrationExecutor, MigrationExecutor>();
+        services.AddSingleton<IMigrationPlanRegistry, InMemoryMigrationPlanRegistry>();
+        services.AddSingleton<IMigrationPlanResolver, MigrationPlanResolver>();
+        services.AddSingleton<IMigrationTargetExecutor, MigrationTargetExecutor>();
         services.AddSingleton<ISchemaDiffEngine, SchemaDiffEngine>();
         services.AddSingleton<GraphSchemaProvisioningAdapter>();
         services.AddSingleton<ISchemaInventoryProvider>(provider => provider.GetRequiredService<GraphSchemaProvisioningAdapter>());
@@ -71,6 +87,46 @@ public static class DependencyInjection
         services.AddHttpClient("JamLabs.SharePoint.Lists.Graph");
         services.AddTransient(typeof(SharePointListRepository<>));
 
+        return services;
+    }
+
+    public static IServiceCollection UseGraphMigrationHistoryStore(
+        this IServiceCollection services,
+        Action<GraphMigrationHistoryStoreOptions>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        if (configure is not null)
+        {
+            services.Replace(ServiceDescriptor.Singleton<GraphMigrationHistoryStoreOptions>(provider =>
+            {
+                var options = new GraphMigrationHistoryStoreOptions();
+                configure(options);
+                return options;
+            }));
+        }
+
+        services.Replace(ServiceDescriptor.Singleton<IMigrationHistoryStore, GraphMigrationHistoryStore>());
+        return services;
+    }
+
+    public static IServiceCollection UseGraphDistributedLockProvider(
+        this IServiceCollection services,
+        Action<GraphDistributedLockProviderOptions>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        if (configure is not null)
+        {
+            services.Replace(ServiceDescriptor.Singleton<GraphDistributedLockProviderOptions>(_ =>
+            {
+                var options = new GraphDistributedLockProviderOptions();
+                configure(options);
+                return options;
+            }));
+        }
+
+        services.Replace(ServiceDescriptor.Singleton<IDistributedLockProvider, GraphDistributedLockProvider>());
         return services;
     }
 }

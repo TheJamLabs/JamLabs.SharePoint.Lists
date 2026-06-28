@@ -27,13 +27,59 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         _httpClientFactory = httpClientFactory;
     }
 
+    private static bool? TryGetNestedBoolean(JsonElement element, string objectProperty, string nestedProperty)
+    {
+        if (!element.TryGetProperty(objectProperty, out var nested) || nested.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        if (!nested.TryGetProperty(nestedProperty, out var value))
+        {
+            return null;
+        }
+
+        return value.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => null,
+        };
+    }
+
+    private static string? TryGetNestedString(JsonElement element, string objectProperty, string nestedProperty)
+    {
+        if (!element.TryGetProperty(objectProperty, out var nested) || nested.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        return TryGetString(nested, nestedProperty);
+    }
+
     public async Task<ExistingListSchema?> GetCurrentSchemaAsync(
         string organizationKey,
         string listName,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? listId = null,
+        bool enableNameFallback = true)
     {
         var context = await CreateContextAsync(organizationKey, cancellationToken).ConfigureAwait(false);
-        var list = await FindListByNameAsync(context, listName, cancellationToken).ConfigureAwait(false);
+        GraphListSummary? list = null;
+        if (!string.IsNullOrWhiteSpace(listId))
+        {
+            list = new GraphListSummary(listId, listName);
+        }
+        else if (enableNameFallback)
+        {
+            list = await FindListByNameAsync(context, listName, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                $"ListId-first provisioning is enabled and no list ID was provided for '{listName}'.");
+        }
+
         if (list is null)
         {
             return null;
@@ -47,7 +93,9 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
     public async Task<ProvisioningExecutionOutcome> ExecuteAsync(
         string organizationKey,
         SchemaReconciliationOperation operation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? listId = null,
+        bool enableNameFallback = true)
     {
         var context = await CreateContextAsync(organizationKey, cancellationToken).ConfigureAwait(false);
 
@@ -62,11 +110,15 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
                 organizationKey,
                 context,
                 operation,
+                listId,
+                enableNameFallback,
                 cancellationToken).ConfigureAwait(false),
             SchemaReconciliationOperationType.UpdateColumn => await UpdateColumnAsync(
                 organizationKey,
                 context,
                 operation,
+                listId,
+                enableNameFallback,
                 cancellationToken).ConfigureAwait(false),
             _ => new ProvisioningExecutionOutcome(
                 ProvisioningOperationStatus.NoOp,
@@ -138,6 +190,8 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         string organizationKey,
         GraphContext context,
         SchemaReconciliationOperation operation,
+        string? listId,
+        bool enableNameFallback,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(operation.ColumnName))
@@ -145,7 +199,14 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             throw new InvalidOperationException("CreateColumn operation requires a column name.");
         }
 
-        var listId = await ResolveListIdAsync(organizationKey, context, operation.ListName, cancellationToken).ConfigureAwait(false);
+        var resolvedListId = await ResolveListIdAsync(
+                organizationKey,
+                context,
+                operation.ListName,
+                listId,
+                enableNameFallback,
+                cancellationToken)
+            .ConfigureAwait(false);
         var payload = BuildCreateColumnPayload(operation);
         string? correlationId;
         try
@@ -153,7 +214,7 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             (_, correlationId) = await SendGraphAsync(
                 context,
                 HttpMethod.Post,
-                $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(listId)}/columns",
+                $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(resolvedListId)}/columns",
                 cancellationToken,
                 JsonSerializer.Serialize(payload, SerializerOptions)).ConfigureAwait(false);
         }
@@ -175,6 +236,8 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         string organizationKey,
         GraphContext context,
         SchemaReconciliationOperation operation,
+        string? listId,
+        bool enableNameFallback,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(operation.ColumnName))
@@ -182,8 +245,15 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             throw new InvalidOperationException("UpdateColumn operation requires a column name.");
         }
 
-        var listId = await ResolveListIdAsync(organizationKey, context, operation.ListName, cancellationToken).ConfigureAwait(false);
-        var columnId = await ResolveColumnIdAsync(context, listId, operation.ColumnName, cancellationToken).ConfigureAwait(false);
+        var resolvedListId = await ResolveListIdAsync(
+                organizationKey,
+                context,
+                operation.ListName,
+                listId,
+                enableNameFallback,
+                cancellationToken)
+            .ConfigureAwait(false);
+        var columnId = await ResolveColumnIdAsync(context, resolvedListId, operation.ColumnName, cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(columnId))
         {
             throw new InvalidOperationException(
@@ -202,7 +272,7 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         var (_, correlationId) = await SendGraphAsync(
             context,
             HttpMethod.Patch,
-            $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(listId)}/columns/{Uri.EscapeDataString(columnId)}",
+            $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(resolvedListId)}/columns/{Uri.EscapeDataString(columnId)}",
             cancellationToken,
             JsonSerializer.Serialize(payload, SerializerOptions)).ConfigureAwait(false);
 
@@ -216,8 +286,21 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         string organizationKey,
         GraphContext context,
         string listName,
+        string? listId,
+        bool enableNameFallback,
         CancellationToken cancellationToken)
     {
+        if (!string.IsNullOrWhiteSpace(listId))
+        {
+            return listId;
+        }
+
+        if (!enableNameFallback)
+        {
+            throw new InvalidOperationException(
+                $"ListId-first provisioning is enabled and no list ID was provided for '{listName}'.");
+        }
+
         var cacheKey = BuildListCacheKey(organizationKey, listName);
         if (_listIdCache.TryGetValue(cacheKey, out var cached))
         {
@@ -301,9 +384,23 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             var type = DetectColumnType(column);
             var required = TryGetBoolean(column, "required");
             var indexed = TryGetBoolean(column, "indexed");
+            var isUnique = TryGetBoolean(column, "enforceUniqueValues");
             var defaultValue = TryGetDefaultValue(column);
+            var allowMultipleSelection = TryGetNestedBoolean(column, "personOrGroup", "allowMultipleSelection")
+                                         ?? TryGetNestedBoolean(column, "lookup", "allowMultipleValues");
+            var lookupListId = TryGetNestedString(column, "lookup", "listId");
+            var lookupField = TryGetNestedString(column, "lookup", "columnName");
 
-            results.Add(new ExistingColumnSchema(internalName, type, required, defaultValue, indexed));
+            results.Add(new ExistingColumnSchema(
+                internalName,
+                type,
+                required,
+                defaultValue,
+                indexed,
+                isUnique,
+                allowMultipleSelection,
+                lookupListId,
+                lookupField));
         }
 
         return results;
@@ -337,6 +434,11 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         if (HasObjectProperty(column, "personOrGroup"))
         {
             return SharePointColumnType.PersonOrGroup;
+        }
+
+        if (HasObjectProperty(column, "lookup"))
+        {
+            return SharePointColumnType.Lookup;
         }
 
         if (HasObjectProperty(column, "choice"))
@@ -375,6 +477,7 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             ["name"] = operation.ColumnName,
             ["required"] = TryParseBoolean(operation.Details, "required", fallback: false),
             ["indexed"] = TryParseBoolean(operation.Details, "isIndexed", fallback: false),
+            ["enforceUniqueValues"] = TryParseBoolean(operation.Details, "isUnique", fallback: false),
         };
 
         var columnType = ParseColumnType(operation.Details, "columnType");
@@ -406,6 +509,20 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             payload["indexed"] = bool.Parse(indexedTo!);
         }
 
+        if (operation.Details.TryGetValue("isUnique.to", out var uniqueTo))
+        {
+            payload["enforceUniqueValues"] = bool.Parse(uniqueTo!);
+        }
+
+        if (operation.Details.TryGetValue("allowMultipleSelection.to", out var allowMultipleTo) &&
+            bool.TryParse(allowMultipleTo, out var allowMultiple))
+        {
+            payload["personOrGroup"] = new Dictionary<string, object?>
+            {
+                ["allowMultipleSelection"] = allowMultiple,
+            };
+        }
+
         if (operation.Details.TryGetValue("defaultValue.to", out var defaultTo))
         {
             payload["defaultValue"] = string.IsNullOrWhiteSpace(defaultTo)
@@ -427,6 +544,7 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             SharePointColumnType.DateTime => "dateTime",
             SharePointColumnType.Boolean => "boolean",
             SharePointColumnType.PersonOrGroup => "personOrGroup",
+            SharePointColumnType.Lookup => "lookup",
             _ => "text",
         };
     }
@@ -459,9 +577,15 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             SharePointColumnType.Boolean => new Dictionary<string, object?>(),
             SharePointColumnType.PersonOrGroup => new Dictionary<string, object?>
             {
-                ["allowMultipleSelection"] = false,
+                ["allowMultipleSelection"] = TryParseBoolean(details, "allowMultipleSelection", fallback: false),
                 ["chooseFromType"] = "peopleAndGroups",
                 ["displayAs"] = "name",
+            },
+            SharePointColumnType.Lookup => new Dictionary<string, object?>
+            {
+                ["allowMultipleValues"] = TryParseBoolean(details, "allowMultipleSelection", fallback: false),
+                ["listId"] = details.GetValueOrDefault("lookupListId"),
+                ["columnName"] = details.GetValueOrDefault("lookupFieldInternalName"),
             },
             _ => new Dictionary<string, object?>
             {

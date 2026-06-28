@@ -17,4 +17,6 @@ public interface ISharePointConfigurationRegistry
     string GetListIdForModel(string organizationKey, Type modelType);
 
     bool TryGetTypedListBinding(string organizationKey, Type modelType, out SharePointTypedListBinding binding);
+
+    IReadOnlyList<SharePointTypedListBinding> GetTypedListBindings(string organizationKey);
 }

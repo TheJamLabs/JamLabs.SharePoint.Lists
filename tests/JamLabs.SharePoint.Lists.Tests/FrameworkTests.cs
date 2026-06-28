@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using JamLabs.SharePoint.Lists.Attributes;
+using JamLabs.SharePoint.Lists.Coordination;
 using JamLabs.SharePoint.Lists.Diagnostics;
 using JamLabs.SharePoint.Lists.Graph;
 using JamLabs.SharePoint.Lists.Mapping;
@@ -13,6 +14,7 @@ using JamLabs.SharePoint.Lists.Permissions;
 using JamLabs.SharePoint.Lists.Provisioning;
 using JamLabs.SharePoint.Lists.Recommendations;
 using JamLabs.SharePoint.Lists.Repositories;
+using JamLabs.SharePoint.Lists.Status;
 using JamLabs.SharePoint.Lists.Sync;
 using JamLabs.SharePoint.Lists.Validation;
 
@@ -33,6 +35,274 @@ public sealed class FrameworkTests
         Assert.NotNull(metadata.ItemIdProperty);
         Assert.NotNull(metadata.ETagProperty);
         Assert.NotNull(metadata.ModifiedProperty);
+    }
+
+    [Fact]
+    public async Task FileMigrationHistoryStore_persists_entries_across_store_recreation()
+    {
+        var filePath = Path.Combine(Path.GetTempPath(), $"jamlabs-history-{Guid.NewGuid():N}.json");
+        try
+        {
+            var options = new FileMigrationHistoryStoreOptions
+            {
+                FilePath = filePath,
+                RetentionPolicy = new MigrationHistoryRetentionPolicy(MaxEntriesPerScope: 100, MaxAgeDays: null),
+            };
+            var storeA = new FileMigrationHistoryStore(options);
+            await storeA.AppendAsync(CreateMigrationEntry("org-a", "RiskRegister", "v1", "v2"), CancellationToken.None);
+
+            var storeB = new FileMigrationHistoryStore(options);
+            var history = await storeB.GetHistoryAsync("org-a", "RiskRegister", CancellationToken.None);
+
+            Assert.Single(history);
+            Assert.Equal("v2", history[0].ToVersion);
+        }
+        finally
+        {
+            if (File.Exists(filePath))
+            {
+                File.Delete(filePath);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task FileMigrationHistoryStore_applies_retention_pruning_per_scope()
+    {
+        var filePath = Path.Combine(Path.GetTempPath(), $"jamlabs-history-{Guid.NewGuid():N}.json");
+        try
+        {
+            var options = new FileMigrationHistoryStoreOptions
+            {
+                FilePath = filePath,
+                RetentionPolicy = new MigrationHistoryRetentionPolicy(MaxEntriesPerScope: 2, MaxAgeDays: null),
+            };
+            var store = new FileMigrationHistoryStore(options);
+            await store.AppendAsync(CreateMigrationEntry("org-a", "RiskRegister", "v1", "v2"), CancellationToken.None);
+            await store.AppendAsync(CreateMigrationEntry("org-a", "RiskRegister", "v2", "v3"), CancellationToken.None);
+            await store.AppendAsync(CreateMigrationEntry("org-a", "RiskRegister", "v3", "v4"), CancellationToken.None);
+
+            var history = await store.GetHistoryAsync("org-a", "RiskRegister", CancellationToken.None);
+            var latest = await store.GetLatestSuccessfulAsync("org-a", "RiskRegister", CancellationToken.None);
+
+            Assert.Equal(2, history.Count);
+            Assert.DoesNotContain(history, item => item.ToVersion == "v2");
+            Assert.Equal("v4", latest?.ToVersion);
+        }
+        finally
+        {
+            if (File.Exists(filePath))
+            {
+                File.Delete(filePath);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task FileMigrationHistoryStore_handles_corrupt_json_by_quarantining_file()
+    {
+        var filePath = Path.Combine(Path.GetTempPath(), $"jamlabs-history-{Guid.NewGuid():N}.json");
+        try
+        {
+            await File.WriteAllTextAsync(filePath, "{this is not json}", CancellationToken.None);
+            var options = new FileMigrationHistoryStoreOptions
+            {
+                FilePath = filePath,
+                RetentionPolicy = new MigrationHistoryRetentionPolicy(MaxEntriesPerScope: 50, MaxAgeDays: null),
+            };
+            var store = new FileMigrationHistoryStore(options);
+
+            var initial = await store.GetHistoryAsync("org-a", "RiskRegister", CancellationToken.None);
+            await store.AppendAsync(CreateMigrationEntry("org-a", "RiskRegister", "v1", "v2"), CancellationToken.None);
+            var repaired = await store.GetHistoryAsync("org-a", "RiskRegister", CancellationToken.None);
+            var quarantine = Directory.GetFiles(
+                Path.GetDirectoryName(filePath)!,
+                $"{Path.GetFileName(filePath)}.corrupt-*");
+
+            Assert.Empty(initial);
+            Assert.Single(repaired);
+            Assert.NotEmpty(quarantine);
+        }
+        finally
+        {
+            if (File.Exists(filePath))
+            {
+                File.Delete(filePath);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task GraphMigrationHistoryStore_returns_latest_successful_entry()
+    {
+        var registry = CreateRegistry(builder =>
+        {
+            builder.AddOrganization("org-a", options =>
+            {
+                options.TenantId = "tenant";
+                options.ClientId = "client";
+                options.SiteId = "site";
+                options.ListId = "default-list";
+                options.ClientSecret = "secret";
+            }, isDefault: true);
+        });
+
+        var responses = new Queue<HttpResponseMessage>(new[]
+        {
+            new HttpResponseMessage(HttpStatusCode.Created),
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = CreateJsonContent("""
+                {
+                  "value": [
+                    {
+                      "id": "item-1",
+                      "fields": {
+                        "OrganizationKey": "org-a",
+                        "ListName": "RiskRegister",
+                        "ModelName": "RiskRecord",
+                        "FromVersion": "v1",
+                        "ToVersion": "v2",
+                        "ExecutedAt": "2026-06-28T10:00:00.0000000+00:00",
+                        "Succeeded": true,
+                        "StepsJson": "[]",
+                        "WarningsJson": "[]",
+                        "ErrorsJson": "[]",
+                        "RollbackGuidance": "none"
+                      }
+                    }
+                  ]
+                }
+                """),
+            },
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = CreateJsonContent("""
+                {
+                  "value": [
+                    {
+                      "id": "item-1",
+                      "fields": {
+                        "OrganizationKey": "org-a",
+                        "ListName": "RiskRegister",
+                        "ModelName": "RiskRecord",
+                        "FromVersion": "v1",
+                        "ToVersion": "v2",
+                        "ExecutedAt": "2026-06-28T10:00:00.0000000+00:00",
+                        "Succeeded": true,
+                        "StepsJson": "[]",
+                        "WarningsJson": "[]",
+                        "ErrorsJson": "[]",
+                        "RollbackGuidance": "none"
+                      }
+                    }
+                  ]
+                }
+                """),
+            },
+        });
+
+        var store = new GraphMigrationHistoryStore(
+            registry,
+            new StubTokenFactory(),
+            new StubHttpClientFactory(new StubHttpMessageHandler(_ => responses.Dequeue())),
+            new GraphMigrationHistoryStoreOptions
+            {
+                HistoryListId = "history-list",
+                RetentionPolicy = new MigrationHistoryRetentionPolicy(MaxEntriesPerScope: 50, MaxAgeDays: null),
+            });
+
+        await store.AppendAsync(CreateMigrationEntry("org-a", "RiskRegister", "v1", "v2"), CancellationToken.None);
+        var latest = await store.GetLatestSuccessfulAsync("org-a", "RiskRegister", CancellationToken.None);
+
+        Assert.NotNull(latest);
+        Assert.Equal("v2", latest!.ToVersion);
+    }
+
+    [Fact]
+    public async Task GraphMigrationHistoryStore_prunes_excess_entries_by_retention_policy()
+    {
+        var registry = CreateRegistry(builder =>
+        {
+            builder.AddOrganization("org-a", options =>
+            {
+                options.TenantId = "tenant";
+                options.ClientId = "client";
+                options.SiteId = "site";
+                options.ListId = "default-list";
+                options.ClientSecret = "secret";
+            }, isDefault: true);
+        });
+
+        var deletedUris = new List<string>();
+        var responses = new Queue<HttpResponseMessage>(new[]
+        {
+            new HttpResponseMessage(HttpStatusCode.Created),
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = CreateJsonContent("""
+                {
+                  "value": [
+                    {
+                      "id": "item-old",
+                      "fields": {
+                        "OrganizationKey": "org-a",
+                        "ListName": "RiskRegister",
+                        "ModelName": "RiskRecord",
+                        "FromVersion": "v1",
+                        "ToVersion": "v2",
+                        "ExecutedAt": "2026-06-28T09:00:00.0000000+00:00",
+                        "Succeeded": true,
+                        "StepsJson": "[]",
+                        "WarningsJson": "[]",
+                        "ErrorsJson": "[]",
+                        "RollbackGuidance": "none"
+                      }
+                    },
+                    {
+                      "id": "item-new",
+                      "fields": {
+                        "OrganizationKey": "org-a",
+                        "ListName": "RiskRegister",
+                        "ModelName": "RiskRecord",
+                        "FromVersion": "v2",
+                        "ToVersion": "v3",
+                        "ExecutedAt": "2026-06-28T10:00:00.0000000+00:00",
+                        "Succeeded": true,
+                        "StepsJson": "[]",
+                        "WarningsJson": "[]",
+                        "ErrorsJson": "[]",
+                        "RollbackGuidance": "none"
+                      }
+                    }
+                  ]
+                }
+                """),
+            },
+            new HttpResponseMessage(HttpStatusCode.NoContent),
+        });
+
+        var store = new GraphMigrationHistoryStore(
+            registry,
+            new StubTokenFactory(),
+            new StubHttpClientFactory(new StubHttpMessageHandler(request =>
+            {
+                if (request.Method == HttpMethod.Delete)
+                {
+                    deletedUris.Add(request.RequestUri!.AbsolutePath);
+                }
+
+                return responses.Dequeue();
+            })),
+            new GraphMigrationHistoryStoreOptions
+            {
+                HistoryListId = "history-list",
+                RetentionPolicy = new MigrationHistoryRetentionPolicy(MaxEntriesPerScope: 1, MaxAgeDays: null),
+            });
+
+        await store.AppendAsync(CreateMigrationEntry("org-a", "RiskRegister", "v3", "v4"), CancellationToken.None);
+
+        Assert.Contains(deletedUris, uri => uri.EndsWith("/sites/site/lists/history-list/items/item-old", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -456,6 +726,109 @@ public sealed class FrameworkTests
     }
 
     [Fact]
+    public void MigrationPlanRegistry_rejects_duplicate_edges()
+    {
+        var registry = new InMemoryMigrationPlanRegistry();
+        registry.Register(new MigrationPlanDefinition(
+            "RiskRegister",
+            "RiskRecord",
+            "v1",
+            "v2",
+            new[] { new SchemaMigrationStep("s1", 1, "step", false, ct => Task.CompletedTask) }));
+
+        var exception = Assert.Throws<InvalidOperationException>(() =>
+            registry.Register(new MigrationPlanDefinition(
+                "RiskRegister",
+                "RiskRecord",
+                "v1",
+                "v2",
+                new[] { new SchemaMigrationStep("s2", 1, "step", false, ct => Task.CompletedTask) })));
+
+        Assert.Contains("Duplicate migration edge", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void MigrationPlanResolver_resolves_deterministic_chain()
+    {
+        var registry = new InMemoryMigrationPlanRegistry();
+        registry.Register(new MigrationPlanDefinition(
+            "RiskRegister",
+            "RiskRecord",
+            "v1",
+            "v2",
+            new[] { new SchemaMigrationStep("s1", 1, "step-1", false, ct => Task.CompletedTask) }));
+        registry.Register(new MigrationPlanDefinition(
+            "RiskRegister",
+            "RiskRecord",
+            "v2",
+            "v3",
+            new[] { new SchemaMigrationStep("s2", 1, "step-2", false, ct => Task.CompletedTask) }));
+        var resolver = new MigrationPlanResolver(registry);
+
+        var plan = resolver.Resolve("RiskRegister", "RiskRecord", "v1", "v3");
+
+        Assert.Equal(new[] { "v1", "v2", "v3" }, plan.VersionPath);
+        Assert.Equal(2, plan.Steps.Count);
+        Assert.Equal("v1->v2:s1", plan.Steps[0].StepId);
+        Assert.Equal("v2->v3:s2", plan.Steps[1].StepId);
+    }
+
+    [Fact]
+    public void MigrationPlanResolver_guards_against_loops_without_target_path()
+    {
+        var registry = new InMemoryMigrationPlanRegistry();
+        registry.Register(new MigrationPlanDefinition(
+            "RiskRegister",
+            "RiskRecord",
+            "v1",
+            "v2",
+            new[] { new SchemaMigrationStep("s1", 1, "step-1", false, ct => Task.CompletedTask) }));
+        registry.Register(new MigrationPlanDefinition(
+            "RiskRegister",
+            "RiskRecord",
+            "v2",
+            "v1",
+            new[] { new SchemaMigrationStep("s2", 1, "step-2", false, ct => Task.CompletedTask) }));
+        var resolver = new MigrationPlanResolver(registry);
+
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => resolver.Resolve("RiskRegister", "RiskRecord", "v1", "v3"));
+
+        Assert.Contains("No migration path", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task MigrationTargetExecutor_uses_latest_successful_version_as_start()
+    {
+        var historyStore = new InMemoryMigrationHistoryStore();
+        await historyStore.AppendAsync(
+            CreateMigrationEntry("org-a", "RiskRegister", "v0", "v1"),
+            CancellationToken.None);
+        var registry = new InMemoryMigrationPlanRegistry();
+        registry.Register(new MigrationPlanDefinition(
+            "RiskRegister",
+            "RiskRecord",
+            "v1",
+            "v2",
+            new[] { new SchemaMigrationStep("s1", 1, "step-1", false, ct => Task.CompletedTask) }));
+        var resolver = new MigrationPlanResolver(registry);
+        var executor = new MigrationExecutor(new AllowAllMigrationApprovalPolicy(), historyStore, new RecordingMetricsEmitter());
+        var targetExecutor = new MigrationTargetExecutor(historyStore, resolver, executor);
+
+        var result = await targetExecutor.ExecuteToTargetAsync(
+            "org-a",
+            "RiskRegister",
+            "RiskRecord",
+            "v2",
+            CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Single(result.Steps);
+        Assert.Equal("v1", result.FromVersion);
+        Assert.Equal("v2", result.ToVersion);
+    }
+
+    [Fact]
     public async Task PermissionValidator_reports_granted_state_in_readonly_mode()
     {
         var registry = CreateRegistry(builder =>
@@ -479,6 +852,51 @@ public sealed class FrameworkTests
 
         Assert.Equal(2, result.Count);
         Assert.All(result, item => Assert.Equal(PermissionStateOutcome.Granted, item.Outcome));
+    }
+
+    [Fact]
+    public async Task AggregatePermissionValidator_validates_all_typed_list_bindings_with_mixed_outcomes()
+    {
+        var registry = CreateRegistry(builder =>
+        {
+            builder.AddOrganization("org-a", options =>
+            {
+                options.TenantId = "tenant";
+                options.ClientId = "client";
+                options.SiteId = "site";
+                options.ListId = "default-list";
+                options.ClientSecret = "secret";
+            }, isDefault: true);
+            builder.AddTypedList<CustomerRecord>("org-a", "list-1");
+            builder.AddTypedList<AuditRecord>("org-a", "list-2");
+        });
+
+        var validator = new GraphPermissionValidator(
+            registry,
+            new StubTokenFactory(),
+            new StubHttpClientFactory(new StubHttpMessageHandler(request =>
+            {
+                var uri = request.RequestUri!.AbsoluteUri;
+                if (uri.Contains("/lists/list-2", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Forbidden);
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            })),
+            new RecordingDiagnosticsEmitter());
+
+        var results = await validator.ValidateAllAsync(
+            "org-a",
+            PermissionValidationMode.ReadOnlyValidation,
+            explicitTargets: null,
+            CancellationToken.None);
+
+        Assert.Equal(2, results.Count);
+        Assert.Contains(results, item => item.ListId == "list-1");
+        Assert.Contains(results, item => item.ListId == "list-2");
+        Assert.Contains(results, item => item.Outcome == PermissionStateOutcome.Granted);
+        Assert.Contains(results, item => item.Outcome == PermissionStateOutcome.Missing);
     }
 
     [Fact]
@@ -679,6 +1097,49 @@ public sealed class FrameworkTests
     }
 
     [Fact]
+    public void SchemaDiffEngine_flags_lookup_and_uniqueness_drift_as_conflict()
+    {
+        var engine = new SchemaDiffEngine();
+        var declared = new ListSchemaDefinition(
+            "RiskRegister",
+            "RiskRecord",
+            "v4",
+            new[]
+            {
+                new ColumnSchemaDefinition(
+                    "OwnerLookup",
+                    SharePointColumnType.Lookup,
+                    IsUnique: true,
+                    AllowMultipleSelection: true,
+                    LookupListId: "lookup-list-new",
+                    LookupFieldInternalName: "Title"),
+            });
+        var existing = new ExistingListSchema(
+            "RiskRegister",
+            new[]
+            {
+                new ExistingColumnSchema(
+                    "OwnerLookup",
+                    SharePointColumnType.Lookup,
+                    Required: false,
+                    DefaultValue: null,
+                    IsIndexed: false,
+                    IsUnique: false,
+                    AllowMultipleSelection: false,
+                    LookupListId: "lookup-list-old",
+                    LookupFieldInternalName: "Code"),
+            });
+
+        var plan = engine.BuildPlan(declared, existing);
+
+        var operation = Assert.Single(plan.Operations);
+        Assert.Equal(SchemaReconciliationOperationType.Conflict, operation.OperationType);
+        Assert.True(operation.IsBreaking);
+        Assert.Equal("True", operation.Details["isUnique.to"]);
+        Assert.Equal("lookup-list-new", operation.Details["lookupListId.to"]);
+    }
+
+    [Fact]
     public async Task ProvisioningOrchestrator_honors_validate_and_nonbreaking_execution_modes()
     {
         var declared = new ListSchemaDefinition(
@@ -846,6 +1307,165 @@ public sealed class FrameworkTests
     }
 
     [Fact]
+    public async Task GraphSchemaProvisioningAdapter_requires_list_id_when_name_fallback_is_disabled()
+    {
+        var registry = CreateRegistry(builder =>
+        {
+            builder.AddOrganization("org-a", options =>
+            {
+                options.TenantId = "tenant";
+                options.ClientId = "client";
+                options.SiteId = "site";
+                options.ListId = "default-list";
+                options.ClientSecret = "secret";
+            }, isDefault: true);
+        });
+
+        var adapter = new GraphSchemaProvisioningAdapter(
+            registry,
+            new StubTokenFactory(),
+            new StubHttpClientFactory(new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK))));
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            adapter.GetCurrentSchemaAsync(
+                "org-a",
+                "RiskRegister",
+                CancellationToken.None,
+                listId: null,
+                enableNameFallback: false));
+
+        Assert.Contains("ListId-first provisioning", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task GraphSchemaProvisioningAdapter_uses_explicit_list_id_for_create_column()
+    {
+        var registry = CreateRegistry(builder =>
+        {
+            builder.AddOrganization("org-a", options =>
+            {
+                options.TenantId = "tenant";
+                options.ClientId = "client";
+                options.SiteId = "site";
+                options.ListId = "default-list";
+                options.ClientSecret = "secret";
+            }, isDefault: true);
+        });
+
+        string? postUri = null;
+        var adapter = new GraphSchemaProvisioningAdapter(
+            registry,
+            new StubTokenFactory(),
+            new StubHttpClientFactory(new StubHttpMessageHandler(request =>
+            {
+                if (request.Method == HttpMethod.Post)
+                {
+                    postUri = request.RequestUri!.AbsolutePath;
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.Created);
+            })));
+
+        _ = await adapter.ExecuteAsync(
+            "org-a",
+            new SchemaReconciliationOperation(
+                "RiskRegister",
+                ColumnName: "Region",
+                SchemaReconciliationOperationType.CreateColumn,
+                IsBreaking: false,
+                IsAllowedInApplyNonBreaking: true,
+                new Dictionary<string, string?>
+                {
+                    ["columnType"] = "Text",
+                    ["required"] = "false",
+                    ["isIndexed"] = "false",
+                }),
+            CancellationToken.None,
+            listId: "stable-list-id",
+            enableNameFallback: false);
+
+        Assert.NotNull(postUri);
+        Assert.Contains("/lists/stable-list-id/columns", postUri, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FileDistributedLockProvider_times_out_when_scope_is_already_locked()
+    {
+        var lockRoot = Path.Combine(Path.GetTempPath(), "jamlabs-lock-tests", Guid.NewGuid().ToString("N"));
+        var provider = new FileDistributedLockProvider(new FileDistributedLockProviderOptions
+        {
+            LockDirectoryPath = lockRoot,
+        });
+
+        var request = new DistributedLockRequest(
+            "org-a",
+            "RiskRegister",
+            "provisioning.reconcile",
+            TimeSpan.FromMilliseconds(250),
+            TimeSpan.FromMilliseconds(25));
+
+        await using var first = await provider.AcquireAsync(request, CancellationToken.None);
+        var second = await provider.AcquireAsync(request, CancellationToken.None);
+
+        Assert.Equal(DistributedLockOutcome.Acquired, first.Outcome);
+        Assert.Equal(DistributedLockOutcome.TimedOut, second.Outcome);
+
+        await second.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task InMemoryOperationalStatusStore_returns_unified_status_summary()
+    {
+        var store = new InMemoryOperationalStatusStore();
+        await store.RecordProvisioningAsync("org-a", "list-1", driftCount: 2, DateTimeOffset.UtcNow, CancellationToken.None);
+        await store.RecordPermissionAsync("org-a", "list-1", PermissionStateOutcome.Partial, DateTimeOffset.UtcNow, CancellationToken.None);
+        await store.RecordMigrationAsync("org-a", "list-1", "v2", succeeded: true, DateTimeOffset.UtcNow, CancellationToken.None);
+
+        var statuses = await store.GetStatusAsync("org-a", CancellationToken.None);
+        var status = Assert.Single(statuses);
+
+        Assert.Equal("org-a", status.OrganizationKey);
+        Assert.Equal("list-1", status.ListScope);
+        Assert.Equal(2, status.DriftCount);
+        Assert.Equal(PermissionStateOutcome.Partial, status.PermissionOutcome);
+        Assert.Equal("v2", status.MigrationVersion);
+        Assert.True(status.LastMigrationSucceeded);
+        Assert.NotNull(status.LastReconcileAt);
+        Assert.NotNull(status.LastMigrationAt);
+    }
+
+    [Fact]
+    public async Task ProvisioningOrchestrator_returns_warning_when_lock_is_not_acquired()
+    {
+        var declared = new ListSchemaDefinition(
+            "RiskRegister",
+            "RiskRecord",
+            "v1",
+            new[]
+            {
+                new ColumnSchemaDefinition("Title", SharePointColumnType.Text),
+            });
+        var existing = new ExistingListSchema("RiskRegister", Array.Empty<ExistingColumnSchema>());
+
+        var orchestrator = new ProvisioningOrchestrator(
+            new StaticSchemaInventoryProvider(existing),
+            new SchemaDiffEngine(),
+            new RecordingProvisioningOperationExecutor(),
+            new RecordingDiagnosticsEmitter(),
+            new RecordingMetricsEmitter(),
+            new StubDistributedLockProvider(DistributedLockOutcome.TimedOut, "lock timeout"));
+
+        var result = await orchestrator.ReconcileAsync(
+            "org-a",
+            declared,
+            ProvisioningExecutionMode.ApplyAllAllowed,
+            CancellationToken.None);
+
+        Assert.Empty(result.Operations);
+        Assert.Contains(result.Warnings, warning => warning.Contains("lock timeout", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public async Task GraphListClient_returns_items_from_single_page_response()
     {
         var client = CreateGraphListClient(
@@ -1004,6 +1624,26 @@ public sealed class FrameworkTests
     private static StringContent CreateJsonContent(string json) =>
         new(json, Encoding.UTF8, "application/json");
 
+    private static MigrationHistoryEntry CreateMigrationEntry(
+        string organizationKey,
+        string listName,
+        string fromVersion,
+        string toVersion)
+    {
+        return new MigrationHistoryEntry(
+            organizationKey,
+            listName,
+            "RiskRecord",
+            fromVersion,
+            toVersion,
+            DateTimeOffset.UtcNow,
+            Succeeded: true,
+            Steps: Array.Empty<MigrationStepResult>(),
+            Warnings: Array.Empty<string>(),
+            Errors: Array.Empty<string>(),
+            RollbackGuidance: "none");
+    }
+
     private sealed class InMemorySyncEndpoint<T> : ISyncEndpoint<T>
     {
         private readonly Func<T, string> _keySelector;
@@ -1072,10 +1712,14 @@ public sealed class FrameworkTests
         public Task<ExistingListSchema?> GetCurrentSchemaAsync(
             string organizationKey,
             string listName,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? listId,
+            bool enableNameFallback)
         {
             _ = organizationKey;
             _ = listName;
+            _ = listId;
+            _ = enableNameFallback;
             cancellationToken.ThrowIfCancellationRequested();
             return Task.FromResult(_schema);
         }
@@ -1090,9 +1734,13 @@ public sealed class FrameworkTests
         public Task<ProvisioningExecutionOutcome> ExecuteAsync(
             string organizationKey,
             SchemaReconciliationOperation operation,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? listId,
+            bool enableNameFallback)
         {
             _ = organizationKey;
+            _ = listId;
+            _ = enableNameFallback;
             cancellationToken.ThrowIfCancellationRequested();
             ExecutedOperations.Add(operation);
             _correlationCounter++;
@@ -1102,6 +1750,44 @@ public sealed class FrameworkTests
                 $"corr-{_correlationCounter}",
                 "Applied in test executor."));
         }
+    }
+
+    private sealed class StubDistributedLockProvider : IDistributedLockProvider
+    {
+        private readonly DistributedLockOutcome _outcome;
+        private readonly string _message;
+
+        public StubDistributedLockProvider(DistributedLockOutcome outcome, string message)
+        {
+            _outcome = outcome;
+            _message = message;
+        }
+
+        public Task<IDistributedLockHandle> AcquireAsync(
+            DistributedLockRequest request,
+            CancellationToken cancellationToken)
+        {
+            _ = request;
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult<IDistributedLockHandle>(new StubDistributedLockHandle(_outcome, _message));
+        }
+    }
+
+    private sealed class StubDistributedLockHandle : IDistributedLockHandle
+    {
+        public StubDistributedLockHandle(DistributedLockOutcome outcome, string message)
+        {
+            Outcome = outcome;
+            Message = message;
+        }
+
+        public DistributedLockOutcome Outcome { get; }
+
+        public string? OwnerId => null;
+
+        public string? Message { get; }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private sealed class AllowAllMigrationApprovalPolicy : IMigrationApprovalPolicy
