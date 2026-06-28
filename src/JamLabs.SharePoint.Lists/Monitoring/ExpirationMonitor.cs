@@ -41,6 +41,15 @@ public sealed class ExpirationMonitor
         var alerts = new List<ExpirationAlert>();
         var current = now ?? DateTimeOffset.UtcNow;
 
+        if (options.UseManagedIdentity)
+        {
+            alerts.Add(new ExpirationAlert(
+                ExpirationAlertSeverity.Info,
+                "managed-identity-enabled",
+                "Managed identity is configured; monitor host identity health and role assignments.",
+                null));
+        }
+
         if (options.ClientSecretExpiresOn.HasValue)
         {
             AddExpiryAlert(alerts, current, options.ClientSecretExpiresOn.Value, options.ExpirationWarningDays, "client-secret", "Client secret");

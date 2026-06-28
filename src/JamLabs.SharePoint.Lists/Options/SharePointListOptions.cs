@@ -23,6 +23,10 @@ public sealed class SharePointListOptions
 
     public string? CertificateThumbprint { get; set; }
 
+    public bool UseManagedIdentity { get; set; }
+
+    public string? ManagedIdentityClientId { get; set; }
+
     public StoreName CertificateStoreName { get; set; } = StoreName.My;
 
     public StoreLocation CertificateStoreLocation { get; set; } = StoreLocation.CurrentUser;

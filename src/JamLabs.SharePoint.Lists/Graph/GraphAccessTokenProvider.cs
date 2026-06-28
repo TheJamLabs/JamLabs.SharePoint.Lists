@@ -27,6 +27,13 @@ public sealed class GraphAccessTokenProvider : IGraphAccessTokenProvider
 
     private TokenCredential CreateCredential()
     {
+        if (_options.UseManagedIdentity)
+        {
+            return string.IsNullOrWhiteSpace(_options.ManagedIdentityClientId)
+                ? new ManagedIdentityCredential()
+                : new ManagedIdentityCredential(_options.ManagedIdentityClientId);
+        }
+
         if (!string.IsNullOrWhiteSpace(_options.ClientSecret))
         {
             return new ClientSecretCredential(_options.TenantId, _options.ClientId, _options.ClientSecret);

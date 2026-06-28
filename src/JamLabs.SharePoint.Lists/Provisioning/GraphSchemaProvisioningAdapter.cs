@@ -1,0 +1,627 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using JamLabs.SharePoint.Lists.Graph;
+using JamLabs.SharePoint.Lists.Options;
+using JamLabs.SharePoint.Lists.Provisioning;
+
+namespace JamLabs.SharePoint.Lists.Provisioning;
+
+public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, IProvisioningOperationExecutor
+{
+    private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
+    private readonly ISharePointConfigurationRegistry _configurationRegistry;
+    private readonly IGraphAccessTokenProviderFactory _tokenProviderFactory;
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ConcurrentDictionary<string, string> _listIdCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public GraphSchemaProvisioningAdapter(
+        ISharePointConfigurationRegistry configurationRegistry,
+        IGraphAccessTokenProviderFactory tokenProviderFactory,
+        IHttpClientFactory httpClientFactory)
+    {
+        _configurationRegistry = configurationRegistry;
+        _tokenProviderFactory = tokenProviderFactory;
+        _httpClientFactory = httpClientFactory;
+    }
+
+    public async Task<ExistingListSchema?> GetCurrentSchemaAsync(
+        string organizationKey,
+        string listName,
+        CancellationToken cancellationToken)
+    {
+        var context = await CreateContextAsync(organizationKey, cancellationToken).ConfigureAwait(false);
+        var list = await FindListByNameAsync(context, listName, cancellationToken).ConfigureAwait(false);
+        if (list is null)
+        {
+            return null;
+        }
+
+        CacheListId(organizationKey, listName, list.Id);
+        var columns = await GetColumnsAsync(context, list.Id, cancellationToken).ConfigureAwait(false);
+        return new ExistingListSchema(list.DisplayName ?? listName, columns);
+    }
+
+    public async Task<ProvisioningExecutionOutcome> ExecuteAsync(
+        string organizationKey,
+        SchemaReconciliationOperation operation,
+        CancellationToken cancellationToken)
+    {
+        var context = await CreateContextAsync(organizationKey, cancellationToken).ConfigureAwait(false);
+
+        return operation.OperationType switch
+        {
+            SchemaReconciliationOperationType.CreateList => await CreateListAsync(
+                organizationKey,
+                context,
+                operation.ListName,
+                cancellationToken).ConfigureAwait(false),
+            SchemaReconciliationOperationType.CreateColumn => await CreateColumnAsync(
+                organizationKey,
+                context,
+                operation,
+                cancellationToken).ConfigureAwait(false),
+            SchemaReconciliationOperationType.UpdateColumn => await UpdateColumnAsync(
+                organizationKey,
+                context,
+                operation,
+                cancellationToken).ConfigureAwait(false),
+            _ => new ProvisioningExecutionOutcome(
+                ProvisioningOperationStatus.NoOp,
+                CorrelationId: null,
+                Message: $"No execution required for operation type '{operation.OperationType}'."),
+        };
+    }
+
+    private async Task<GraphContext> CreateContextAsync(string organizationKey, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(organizationKey))
+        {
+            throw new ArgumentException("Organization key is required.", nameof(organizationKey));
+        }
+
+        var options = _configurationRegistry.Get(organizationKey);
+        var tokenProvider = _tokenProviderFactory.Create(organizationKey);
+        var token = await tokenProvider.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        return new GraphContext(options, token);
+    }
+
+    private async Task<ProvisioningExecutionOutcome> CreateListAsync(
+        string organizationKey,
+        GraphContext context,
+        string listName,
+        CancellationToken cancellationToken)
+    {
+        var payload = JsonSerializer.Serialize(new
+        {
+            displayName = listName,
+            list = new
+            {
+                template = "genericList",
+            },
+        }, SerializerOptions);
+
+        string? correlationId;
+        try
+        {
+            (_, correlationId) = await SendGraphAsync(
+                context,
+                HttpMethod.Post,
+                $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists",
+                cancellationToken,
+                payload).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
+        {
+            var existing = await FindListByNameAsync(context, listName, cancellationToken).ConfigureAwait(false);
+            if (existing is not null)
+            {
+                CacheListId(organizationKey, listName, existing.Id);
+            }
+
+            return new ProvisioningExecutionOutcome(
+                ProvisioningOperationStatus.NoOp,
+                CorrelationId: null,
+                Message: $"List '{listName}' already exists.");
+        }
+
+        _listIdCache.TryRemove(BuildListCacheKey(organizationKey, listName), out _);
+        return new ProvisioningExecutionOutcome(
+            ProvisioningOperationStatus.Applied,
+            correlationId,
+            $"Created list '{listName}'.");
+    }
+
+    private async Task<ProvisioningExecutionOutcome> CreateColumnAsync(
+        string organizationKey,
+        GraphContext context,
+        SchemaReconciliationOperation operation,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(operation.ColumnName))
+        {
+            throw new InvalidOperationException("CreateColumn operation requires a column name.");
+        }
+
+        var listId = await ResolveListIdAsync(organizationKey, context, operation.ListName, cancellationToken).ConfigureAwait(false);
+        var payload = BuildCreateColumnPayload(operation);
+        string? correlationId;
+        try
+        {
+            (_, correlationId) = await SendGraphAsync(
+                context,
+                HttpMethod.Post,
+                $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(listId)}/columns",
+                cancellationToken,
+                JsonSerializer.Serialize(payload, SerializerOptions)).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
+        {
+            return new ProvisioningExecutionOutcome(
+                ProvisioningOperationStatus.NoOp,
+                CorrelationId: null,
+                Message: $"Column '{operation.ColumnName}' already exists.");
+        }
+
+        return new ProvisioningExecutionOutcome(
+            ProvisioningOperationStatus.Applied,
+            correlationId,
+            $"Created column '{operation.ColumnName}'.");
+    }
+
+    private async Task<ProvisioningExecutionOutcome> UpdateColumnAsync(
+        string organizationKey,
+        GraphContext context,
+        SchemaReconciliationOperation operation,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(operation.ColumnName))
+        {
+            throw new InvalidOperationException("UpdateColumn operation requires a column name.");
+        }
+
+        var listId = await ResolveListIdAsync(organizationKey, context, operation.ListName, cancellationToken).ConfigureAwait(false);
+        var columnId = await ResolveColumnIdAsync(context, listId, operation.ColumnName, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(columnId))
+        {
+            throw new InvalidOperationException(
+                $"Column '{operation.ColumnName}' was not found in list '{operation.ListName}'.");
+        }
+
+        var payload = BuildUpdateColumnPayload(operation);
+        if (payload.Count == 0)
+        {
+            return new ProvisioningExecutionOutcome(
+                ProvisioningOperationStatus.NoOp,
+                CorrelationId: null,
+                Message: $"No mutable properties changed for '{operation.ColumnName}'.");
+        }
+
+        var (_, correlationId) = await SendGraphAsync(
+            context,
+            HttpMethod.Patch,
+            $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(listId)}/columns/{Uri.EscapeDataString(columnId)}",
+            cancellationToken,
+            JsonSerializer.Serialize(payload, SerializerOptions)).ConfigureAwait(false);
+
+        return new ProvisioningExecutionOutcome(
+            ProvisioningOperationStatus.Applied,
+            correlationId,
+            $"Updated column '{operation.ColumnName}'.");
+    }
+
+    private async Task<string> ResolveListIdAsync(
+        string organizationKey,
+        GraphContext context,
+        string listName,
+        CancellationToken cancellationToken)
+    {
+        var cacheKey = BuildListCacheKey(organizationKey, listName);
+        if (_listIdCache.TryGetValue(cacheKey, out var cached))
+        {
+            return cached;
+        }
+
+        var list = await FindListByNameAsync(context, listName, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"List '{listName}' was not found.");
+
+        _listIdCache[cacheKey] = list.Id;
+        return list.Id;
+    }
+
+    private async Task<string?> ResolveColumnIdAsync(
+        GraphContext context,
+        string listId,
+        string columnName,
+        CancellationToken cancellationToken)
+    {
+        var columns = await GetColumnsRawAsync(context, listId, cancellationToken).ConfigureAwait(false);
+        var match = columns.FirstOrDefault(column =>
+        {
+            var name = TryGetString(column, "name");
+            return string.Equals(name, columnName, StringComparison.OrdinalIgnoreCase);
+        });
+
+        return match.ValueKind == JsonValueKind.Undefined ? null : TryGetString(match, "id");
+    }
+
+    private async Task<GraphListSummary?> FindListByNameAsync(
+        GraphContext context,
+        string listName,
+        CancellationToken cancellationToken)
+    {
+        var escapedListName = listName.Replace("'", "''", StringComparison.Ordinal);
+        var requestUri =
+            $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists?$select=id,displayName&$filter=displayName eq '{escapedListName}'";
+
+        var (payload, _) = await SendGraphAsync(
+            context,
+            HttpMethod.Get,
+            requestUri,
+            cancellationToken).ConfigureAwait(false);
+
+        using var document = JsonDocument.Parse(payload);
+        if (!document.RootElement.TryGetProperty("value", out var value) || value.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        foreach (var item in value.EnumerateArray())
+        {
+            var id = TryGetString(item, "id");
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                continue;
+            }
+
+            return new GraphListSummary(id, TryGetString(item, "displayName"));
+        }
+
+        return null;
+    }
+
+    private async Task<IReadOnlyList<ExistingColumnSchema>> GetColumnsAsync(
+        GraphContext context,
+        string listId,
+        CancellationToken cancellationToken)
+    {
+        var columns = await GetColumnsRawAsync(context, listId, cancellationToken).ConfigureAwait(false);
+        var results = new List<ExistingColumnSchema>();
+
+        foreach (var column in columns)
+        {
+            var internalName = TryGetString(column, "name");
+            if (string.IsNullOrWhiteSpace(internalName))
+            {
+                continue;
+            }
+
+            var type = DetectColumnType(column);
+            var required = TryGetBoolean(column, "required");
+            var indexed = TryGetBoolean(column, "indexed");
+            var defaultValue = TryGetDefaultValue(column);
+
+            results.Add(new ExistingColumnSchema(internalName, type, required, defaultValue, indexed));
+        }
+
+        return results;
+    }
+
+    private async Task<IReadOnlyList<JsonElement>> GetColumnsRawAsync(
+        GraphContext context,
+        string listId,
+        CancellationToken cancellationToken)
+    {
+        var requestUri =
+            $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(listId)}/columns";
+
+        var (payload, _) = await SendGraphAsync(
+            context,
+            HttpMethod.Get,
+            requestUri,
+            cancellationToken).ConfigureAwait(false);
+
+        using var document = JsonDocument.Parse(payload);
+        if (!document.RootElement.TryGetProperty("value", out var value) || value.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<JsonElement>();
+        }
+
+        return value.EnumerateArray().Select(item => item.Clone()).ToArray();
+    }
+
+    private static SharePointColumnType DetectColumnType(JsonElement column)
+    {
+        if (HasObjectProperty(column, "personOrGroup"))
+        {
+            return SharePointColumnType.PersonOrGroup;
+        }
+
+        if (HasObjectProperty(column, "choice"))
+        {
+            return SharePointColumnType.Choice;
+        }
+
+        if (HasObjectProperty(column, "number"))
+        {
+            return SharePointColumnType.Number;
+        }
+
+        if (HasObjectProperty(column, "dateTime"))
+        {
+            return SharePointColumnType.DateTime;
+        }
+
+        if (HasObjectProperty(column, "boolean"))
+        {
+            return SharePointColumnType.Boolean;
+        }
+
+        if (column.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.Object)
+        {
+            var multiline = TryGetBoolean(text, "allowMultipleLines");
+            return multiline ? SharePointColumnType.MultilineText : SharePointColumnType.Text;
+        }
+
+        return SharePointColumnType.Text;
+    }
+
+    private static Dictionary<string, object?> BuildCreateColumnPayload(SchemaReconciliationOperation operation)
+    {
+        var payload = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["name"] = operation.ColumnName,
+            ["required"] = TryParseBoolean(operation.Details, "required", fallback: false),
+            ["indexed"] = TryParseBoolean(operation.Details, "isIndexed", fallback: false),
+        };
+
+        var columnType = ParseColumnType(operation.Details, "columnType");
+        payload[GetColumnTypePayloadKey(columnType)] = BuildColumnTypePayload(columnType, operation.Details);
+
+        if (operation.Details.TryGetValue("defaultValue", out var defaultValue) &&
+            !string.IsNullOrWhiteSpace(defaultValue))
+        {
+            payload["defaultValue"] = new Dictionary<string, object?>
+            {
+                ["value"] = defaultValue,
+            };
+        }
+
+        return payload;
+    }
+
+    private static Dictionary<string, object?> BuildUpdateColumnPayload(SchemaReconciliationOperation operation)
+    {
+        var payload = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+
+        if (operation.Details.TryGetValue("required.to", out var requiredTo))
+        {
+            payload["required"] = bool.Parse(requiredTo!);
+        }
+
+        if (operation.Details.TryGetValue("isIndexed.to", out var indexedTo))
+        {
+            payload["indexed"] = bool.Parse(indexedTo!);
+        }
+
+        if (operation.Details.TryGetValue("defaultValue.to", out var defaultTo))
+        {
+            payload["defaultValue"] = string.IsNullOrWhiteSpace(defaultTo)
+                ? null
+                : new Dictionary<string, object?> { ["value"] = defaultTo };
+        }
+
+        return payload;
+    }
+
+    private static string GetColumnTypePayloadKey(SharePointColumnType columnType)
+    {
+        return columnType switch
+        {
+            SharePointColumnType.MultilineText => "text",
+            SharePointColumnType.Text => "text",
+            SharePointColumnType.Choice => "choice",
+            SharePointColumnType.Number => "number",
+            SharePointColumnType.DateTime => "dateTime",
+            SharePointColumnType.Boolean => "boolean",
+            SharePointColumnType.PersonOrGroup => "personOrGroup",
+            _ => "text",
+        };
+    }
+
+    private static object BuildColumnTypePayload(
+        SharePointColumnType columnType,
+        IReadOnlyDictionary<string, string?> details)
+    {
+        return columnType switch
+        {
+            SharePointColumnType.MultilineText => new Dictionary<string, object?>
+            {
+                ["allowMultipleLines"] = true,
+            },
+            SharePointColumnType.Text => new Dictionary<string, object?>
+            {
+                ["allowMultipleLines"] = false,
+            },
+            SharePointColumnType.Choice => new Dictionary<string, object?>
+            {
+                ["allowTextEntry"] = false,
+                ["choices"] = ParseChoices(details),
+            },
+            SharePointColumnType.Number => new Dictionary<string, object?>(),
+            SharePointColumnType.DateTime => new Dictionary<string, object?>
+            {
+                ["displayAs"] = "default",
+                ["format"] = "dateTime",
+            },
+            SharePointColumnType.Boolean => new Dictionary<string, object?>(),
+            SharePointColumnType.PersonOrGroup => new Dictionary<string, object?>
+            {
+                ["allowMultipleSelection"] = false,
+                ["chooseFromType"] = "peopleAndGroups",
+                ["displayAs"] = "name",
+            },
+            _ => new Dictionary<string, object?>
+            {
+                ["allowMultipleLines"] = false,
+            },
+        };
+    }
+
+    private static IReadOnlyList<string> ParseChoices(IReadOnlyDictionary<string, string?> details)
+    {
+        if (!details.TryGetValue("choices", out var choices) || string.IsNullOrWhiteSpace(choices))
+        {
+            return Array.Empty<string>();
+        }
+
+        return choices.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    private static SharePointColumnType ParseColumnType(IReadOnlyDictionary<string, string?> details, string key)
+    {
+        if (!details.TryGetValue(key, out var value) || string.IsNullOrWhiteSpace(value))
+        {
+            return SharePointColumnType.Text;
+        }
+
+        return Enum.Parse<SharePointColumnType>(value, ignoreCase: true);
+    }
+
+    private static bool TryParseBoolean(IReadOnlyDictionary<string, string?> details, string key, bool fallback)
+    {
+        if (!details.TryGetValue(key, out var value) || string.IsNullOrWhiteSpace(value))
+        {
+            return fallback;
+        }
+
+        return bool.Parse(value);
+    }
+
+    private static bool TryGetBoolean(JsonElement element, string propertyName)
+    {
+        if (!element.TryGetProperty(propertyName, out var property))
+        {
+            return false;
+        }
+
+        return property.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => false,
+        };
+    }
+
+    private static bool HasObjectProperty(JsonElement element, string propertyName)
+    {
+        return element.TryGetProperty(propertyName, out var property) &&
+               property.ValueKind == JsonValueKind.Object;
+    }
+
+    private static string? TryGetString(JsonElement element, string propertyName)
+    {
+        if (!element.TryGetProperty(propertyName, out var property))
+        {
+            return null;
+        }
+
+        return property.ValueKind switch
+        {
+            JsonValueKind.String => property.GetString(),
+            JsonValueKind.Number => property.GetRawText(),
+            JsonValueKind.True => bool.TrueString,
+            JsonValueKind.False => bool.FalseString,
+            _ => null,
+        };
+    }
+
+    private static string? TryGetDefaultValue(JsonElement column)
+    {
+        if (!column.TryGetProperty("defaultValue", out var defaultValue) ||
+            defaultValue.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        if (defaultValue.TryGetProperty("value", out var value))
+        {
+            return value.ValueKind == JsonValueKind.String ? value.GetString() : value.GetRawText();
+        }
+
+        return null;
+    }
+
+    private static string BuildListCacheKey(string organizationKey, string listName) =>
+        $"{organizationKey}::{listName}";
+
+    private void CacheListId(string organizationKey, string listName, string listId)
+    {
+        _listIdCache[BuildListCacheKey(organizationKey, listName)] = listId;
+    }
+
+    private async Task<(string Payload, string? CorrelationId)> SendGraphAsync(
+        GraphContext context,
+        HttpMethod method,
+        string requestUri,
+        CancellationToken cancellationToken,
+        string? jsonBody = null)
+    {
+        using var request = new HttpRequestMessage(method, BuildRequestUri(context.Options.BaseUrl, requestUri));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", context.AccessToken);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+        if (jsonBody is not null)
+        {
+            request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+        }
+
+        var httpClient = _httpClientFactory.CreateClient("JamLabs.SharePoint.Lists.Graph");
+        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var payload = response.Content is null
+            ? string.Empty
+            : await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var correlationId = TryGetCorrelationId(response);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException(
+                $"Graph request failed with {(int)response.StatusCode} ({response.ReasonPhrase}). Payload: {payload}",
+                null,
+                response.StatusCode);
+        }
+
+        return (payload, correlationId);
+    }
+
+    private static Uri BuildRequestUri(string baseUrl, string requestUri)
+    {
+        if (Uri.TryCreate(requestUri, UriKind.Absolute, out var absoluteUri))
+        {
+            return absoluteUri;
+        }
+
+        return new Uri(new Uri(baseUrl.TrimEnd('/') + "/"), requestUri.TrimStart('/'));
+    }
+
+    private static string? TryGetCorrelationId(HttpResponseMessage response)
+    {
+        if (response.Headers.TryGetValues("request-id", out var requestIds))
+        {
+            return requestIds.FirstOrDefault();
+        }
+
+        if (response.Headers.TryGetValues("client-request-id", out var clientRequestIds))
+        {
+            return clientRequestIds.FirstOrDefault();
+        }
+
+        return null;
+    }
+
+    private readonly record struct GraphContext(SharePointListOptions Options, string AccessToken);
+
+    private sealed record GraphListSummary(string Id, string? DisplayName);
+}

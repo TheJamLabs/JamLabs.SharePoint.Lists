@@ -13,4 +13,8 @@ public interface ISharePointConfigurationRegistry
     IReadOnlyDictionary<string, SharePointListOptions> GetAll();
 
     bool TryGet(string organizationKey, out SharePointListOptions options);
+
+    string GetListIdForModel(string organizationKey, Type modelType);
+
+    bool TryGetTypedListBinding(string organizationKey, Type modelType, out SharePointTypedListBinding binding);
 }
