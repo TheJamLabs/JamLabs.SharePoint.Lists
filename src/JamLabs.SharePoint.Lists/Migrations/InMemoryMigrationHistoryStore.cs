@@ -25,6 +25,28 @@ public sealed class InMemoryMigrationHistoryStore : IMigrationHistoryStore
         }
     }
 
+    public Task<MigrationHistoryEntry?> GetLatestSuccessfulAsync(
+        string organizationKey,
+        string listName,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var key = BuildKey(organizationKey, listName);
+        if (!_entries.TryGetValue(key, out var entries))
+        {
+            return Task.FromResult<MigrationHistoryEntry?>(null);
+        }
+
+        lock (entries)
+        {
+            var latest = entries
+                .Where(entry => entry.Succeeded)
+                .OrderByDescending(entry => entry.ExecutedAt)
+                .FirstOrDefault();
+            return Task.FromResult(latest);
+        }
+    }
+
     public Task AppendAsync(MigrationHistoryEntry entry, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

@@ -107,4 +107,16 @@ public sealed class SharePointConfigurationRegistry : ISharePointConfigurationRe
 
         return orgBindings.TryGetValue(modelTypeName, out binding!);
     }
+
+    public IReadOnlyList<SharePointTypedListBinding> GetTypedListBindings(string organizationKey)
+    {
+        if (!_typedListBindings.TryGetValue(organizationKey, out var bindings))
+        {
+            return Array.Empty<SharePointTypedListBinding>();
+        }
+
+        return bindings.Values
+            .OrderBy(binding => binding.ModelType, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
 }

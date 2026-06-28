@@ -8,26 +8,30 @@ using JamLabs.SharePoint.Lists.Diagnostics;
 using JamLabs.SharePoint.Lists.Graph;
 using JamLabs.SharePoint.Lists.Options;
 using JamLabs.SharePoint.Lists.Permissions;
+using JamLabs.SharePoint.Lists.Status;
 
 namespace JamLabs.SharePoint.Lists.Permissions;
 
-public sealed class GraphPermissionValidator : IPermissionValidator
+public sealed class GraphPermissionValidator : IPermissionValidator, IAggregatePermissionValidator
 {
     private readonly ISharePointConfigurationRegistry _configurationRegistry;
     private readonly IGraphAccessTokenProviderFactory _tokenProviderFactory;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IDiagnosticsEmitter _diagnosticsEmitter;
+    private readonly IOperationalStatusStore _statusStore;
 
     public GraphPermissionValidator(
         ISharePointConfigurationRegistry configurationRegistry,
         IGraphAccessTokenProviderFactory tokenProviderFactory,
         IHttpClientFactory httpClientFactory,
-        IDiagnosticsEmitter diagnosticsEmitter)
+        IDiagnosticsEmitter diagnosticsEmitter,
+        IOperationalStatusStore? statusStore = null)
     {
         _configurationRegistry = configurationRegistry;
         _tokenProviderFactory = tokenProviderFactory;
         _httpClientFactory = httpClientFactory;
         _diagnosticsEmitter = diagnosticsEmitter;
+        _statusStore = statusStore ?? new InMemoryOperationalStatusStore();
     }
 
     public async Task<IReadOnlyList<PermissionStateResult>> ValidateAsync(
@@ -41,6 +45,55 @@ public sealed class GraphPermissionValidator : IPermissionValidator
         }
 
         var options = _configurationRegistry.Get(organizationKey);
+        return await ValidateForOptionsAsync(organizationKey, options, mode, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<AggregatePermissionValidationResult>> ValidateAllAsync(
+        string organizationKey,
+        PermissionValidationMode mode,
+        IReadOnlyList<PermissionValidationTarget>? explicitTargets,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(organizationKey))
+        {
+            throw new ArgumentException("Organization key is required.", nameof(organizationKey));
+        }
+
+        var baseOptions = _configurationRegistry.Get(organizationKey);
+        var targets = ResolveTargets(organizationKey, baseOptions, explicitTargets);
+        var results = new List<AggregatePermissionValidationResult>(targets.Count);
+
+        foreach (var target in targets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var checks = await ValidateForOptionsAsync(
+                    organizationKey,
+                    CloneOptionsWithListId(baseOptions, target.ListId),
+                    mode,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            results.Add(new AggregatePermissionValidationResult(
+                target.ListId,
+                target.ModelType,
+                FoldOutcome(checks),
+                checks));
+            await _statusStore.RecordPermissionAsync(
+                organizationKey,
+                target.ListId,
+                FoldOutcome(checks),
+                DateTimeOffset.UtcNow,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return results;
+    }
+
+    private async Task<IReadOnlyList<PermissionStateResult>> ValidateForOptionsAsync(
+        string organizationKey,
+        SharePointListOptions options,
+        PermissionValidationMode mode,
+        CancellationToken cancellationToken)
+    {
         string token;
         try
         {
@@ -110,7 +163,41 @@ public sealed class GraphPermissionValidator : IPermissionValidator
             results.Add(assignmentOutcome);
         }
 
+        await _statusStore.RecordPermissionAsync(
+            organizationKey,
+            options.ListId,
+            FoldOutcome(results),
+            DateTimeOffset.UtcNow,
+            cancellationToken).ConfigureAwait(false);
+
         return results;
+    }
+
+    private IReadOnlyList<PermissionValidationTarget> ResolveTargets(
+        string organizationKey,
+        SharePointListOptions options,
+        IReadOnlyList<PermissionValidationTarget>? explicitTargets)
+    {
+        if (explicitTargets is { Count: > 0 })
+        {
+            return explicitTargets
+                .Where(target => !string.IsNullOrWhiteSpace(target.ListId))
+                .GroupBy(target => target.ListId, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.First())
+                .ToArray();
+        }
+
+        var typedBindings = _configurationRegistry.GetTypedListBindings(organizationKey);
+        if (typedBindings.Count == 0)
+        {
+            return new[] { new PermissionValidationTarget(options.ListId) };
+        }
+
+        return typedBindings
+            .Select(binding => new PermissionValidationTarget(binding.ListId, binding.ModelType))
+            .GroupBy(target => target.ListId, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .ToArray();
     }
 
     private async Task<PermissionStateResult> ApplyAssignmentAsync(
@@ -394,6 +481,47 @@ public sealed class GraphPermissionValidator : IPermissionValidator
             InvalidOperationException or ArgumentException => FrameworkErrorCategory.Configuration,
             _ => FrameworkErrorClassifier.Classify(ex),
         };
+
+    private static PermissionStateOutcome FoldOutcome(IReadOnlyList<PermissionStateResult> checks)
+    {
+        if (checks.Any(check => check.Outcome == PermissionStateOutcome.Conflict))
+        {
+            return PermissionStateOutcome.Conflict;
+        }
+
+        if (checks.Any(check => check.Outcome == PermissionStateOutcome.Missing))
+        {
+            return PermissionStateOutcome.Missing;
+        }
+
+        if (checks.Any(check => check.Outcome == PermissionStateOutcome.Partial))
+        {
+            return PermissionStateOutcome.Partial;
+        }
+
+        return PermissionStateOutcome.Granted;
+    }
+
+    private static SharePointListOptions CloneOptionsWithListId(SharePointListOptions source, string listId)
+    {
+        return new SharePointListOptions
+        {
+            TenantId = source.TenantId,
+            ClientId = source.ClientId,
+            SiteId = source.SiteId,
+            ListId = listId,
+            ClientSecret = source.ClientSecret,
+            ClientSecretExpiresOn = source.ClientSecretExpiresOn,
+            CertificateThumbprint = source.CertificateThumbprint,
+            UseManagedIdentity = source.UseManagedIdentity,
+            ManagedIdentityClientId = source.ManagedIdentityClientId,
+            CertificateStoreName = source.CertificateStoreName,
+            CertificateStoreLocation = source.CertificateStoreLocation,
+            ExpirationWarningDays = source.ExpirationWarningDays,
+            BaseUrl = source.BaseUrl,
+            Scope = source.Scope,
+        };
+    }
 
     private static Uri BuildRequestUri(string baseUrl, string requestUri)
     {

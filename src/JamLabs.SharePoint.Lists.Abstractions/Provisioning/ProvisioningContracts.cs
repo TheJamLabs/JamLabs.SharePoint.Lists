@@ -16,6 +16,7 @@ public enum SharePointColumnType
     DateTime,
     Boolean,
     PersonOrGroup,
+    Lookup,
 }
 
 public enum SchemaReconciliationOperationType
@@ -44,7 +45,13 @@ public sealed record ColumnSchemaDefinition(
     IReadOnlyList<string>? Choices = null,
     bool IsIndexed = false,
     bool IsFilterable = false,
-    bool IsSortable = false);
+    bool IsSortable = false,
+    bool IsUnique = false,
+    bool? AllowMultipleSelection = null,
+    string? LookupListId = null,
+    string? LookupFieldInternalName = null,
+    string? IndexPolicy = null,
+    string? ContentTypeId = null);
 
 public sealed record ListSchemaDefinition(
     string ListName,
@@ -57,7 +64,11 @@ public sealed record ExistingColumnSchema(
     SharePointColumnType ColumnType,
     bool Required,
     string? DefaultValue,
-    bool IsIndexed);
+    bool IsIndexed,
+    bool IsUnique = false,
+    bool? AllowMultipleSelection = null,
+    string? LookupListId = null,
+    string? LookupFieldInternalName = null);
 
 public sealed record ExistingListSchema(
     string ListName,
@@ -101,7 +112,9 @@ public interface ISchemaInventoryProvider
     Task<ExistingListSchema?> GetCurrentSchemaAsync(
         string organizationKey,
         string listName,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? listId = null,
+        bool enableNameFallback = true);
 }
 
 public interface ISchemaDiffEngine
@@ -114,7 +127,9 @@ public interface IProvisioningOperationExecutor
     Task<ProvisioningExecutionOutcome> ExecuteAsync(
         string organizationKey,
         SchemaReconciliationOperation operation,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? listId = null,
+        bool enableNameFallback = true);
 }
 
 public interface IProvisioningOrchestrator
@@ -122,11 +137,15 @@ public interface IProvisioningOrchestrator
     Task<SchemaReconciliationPlan> BuildPlanAsync(
         string organizationKey,
         ListSchemaDefinition declaredSchema,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? listId = null,
+        bool enableNameFallback = true);
 
     Task<ProvisioningResult> ReconcileAsync(
         string organizationKey,
         ListSchemaDefinition declaredSchema,
         ProvisioningExecutionMode mode,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? listId = null,
+        bool enableNameFallback = true);
 }

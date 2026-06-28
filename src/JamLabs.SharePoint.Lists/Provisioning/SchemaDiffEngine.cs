@@ -36,6 +36,12 @@ public sealed class SchemaDiffEngine : ISchemaDiffEngine
                         ["required"] = column.Required.ToString(),
                         ["defaultValue"] = column.DefaultValue,
                         ["isIndexed"] = column.IsIndexed.ToString(),
+                        ["isUnique"] = column.IsUnique.ToString(),
+                        ["allowMultipleSelection"] = column.AllowMultipleSelection?.ToString(),
+                        ["lookupListId"] = column.LookupListId,
+                        ["lookupFieldInternalName"] = column.LookupFieldInternalName,
+                        ["indexPolicy"] = column.IndexPolicy,
+                        ["contentTypeId"] = column.ContentTypeId,
                         ["choices"] = column.Choices is null ? null : string.Join("|", column.Choices),
                     }));
             }
@@ -63,6 +69,12 @@ public sealed class SchemaDiffEngine : ISchemaDiffEngine
                         ["required"] = declaredColumn.Required.ToString(),
                         ["defaultValue"] = declaredColumn.DefaultValue,
                         ["isIndexed"] = declaredColumn.IsIndexed.ToString(),
+                        ["isUnique"] = declaredColumn.IsUnique.ToString(),
+                        ["allowMultipleSelection"] = declaredColumn.AllowMultipleSelection?.ToString(),
+                        ["lookupListId"] = declaredColumn.LookupListId,
+                        ["lookupFieldInternalName"] = declaredColumn.LookupFieldInternalName,
+                        ["indexPolicy"] = declaredColumn.IndexPolicy,
+                        ["contentTypeId"] = declaredColumn.ContentTypeId,
                         ["choices"] = declaredColumn.Choices is null ? null : string.Join("|", declaredColumn.Choices),
                     }));
                 continue;
@@ -111,6 +123,47 @@ public sealed class SchemaDiffEngine : ISchemaDiffEngine
 
                 details["isIndexed.from"] = currentColumn.IsIndexed.ToString();
                 details["isIndexed.to"] = declaredColumn.IsIndexed.ToString();
+            }
+
+            if (declaredColumn.IsUnique != currentColumn.IsUnique)
+            {
+                needsUpdate = true;
+                if (!currentColumn.IsUnique && declaredColumn.IsUnique)
+                {
+                    isBreaking = true;
+                }
+
+                details["isUnique.from"] = currentColumn.IsUnique.ToString();
+                details["isUnique.to"] = declaredColumn.IsUnique.ToString();
+            }
+
+            var declaredMultiple = declaredColumn.AllowMultipleSelection;
+            var currentMultiple = currentColumn.AllowMultipleSelection;
+            if (declaredMultiple.HasValue && declaredMultiple != currentMultiple)
+            {
+                needsUpdate = true;
+                details["allowMultipleSelection.from"] = currentMultiple?.ToString();
+                details["allowMultipleSelection.to"] = declaredMultiple.Value.ToString();
+            }
+
+            var declaredLookupList = declaredColumn.LookupListId ?? string.Empty;
+            var currentLookupList = currentColumn.LookupListId ?? string.Empty;
+            if (!string.Equals(declaredLookupList, currentLookupList, StringComparison.OrdinalIgnoreCase))
+            {
+                needsUpdate = true;
+                isBreaking = true;
+                details["lookupListId.from"] = currentColumn.LookupListId;
+                details["lookupListId.to"] = declaredColumn.LookupListId;
+            }
+
+            var declaredLookupField = declaredColumn.LookupFieldInternalName ?? string.Empty;
+            var currentLookupField = currentColumn.LookupFieldInternalName ?? string.Empty;
+            if (!string.Equals(declaredLookupField, currentLookupField, StringComparison.OrdinalIgnoreCase))
+            {
+                needsUpdate = true;
+                isBreaking = true;
+                details["lookupFieldInternalName.from"] = currentColumn.LookupFieldInternalName;
+                details["lookupFieldInternalName.to"] = declaredColumn.LookupFieldInternalName;
             }
 
             if (!needsUpdate)

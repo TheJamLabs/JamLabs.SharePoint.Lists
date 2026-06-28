@@ -7,9 +7,13 @@ public sealed class ThrowingProvisioningOperationExecutor : IProvisioningOperati
     public Task<ProvisioningExecutionOutcome> ExecuteAsync(
         string organizationKey,
         SchemaReconciliationOperation operation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? listId = null,
+        bool enableNameFallback = true)
     {
         _ = organizationKey;
+        _ = listId;
+        _ = enableNameFallback;
         cancellationToken.ThrowIfCancellationRequested();
 
         throw new InvalidOperationException(

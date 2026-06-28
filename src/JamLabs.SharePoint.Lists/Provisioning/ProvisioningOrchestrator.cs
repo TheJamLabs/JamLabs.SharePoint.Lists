@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using JamLabs.SharePoint.Lists.Coordination;
 using JamLabs.SharePoint.Lists.Diagnostics;
 using JamLabs.SharePoint.Lists.Provisioning;
+using JamLabs.SharePoint.Lists.Status;
 
 namespace JamLabs.SharePoint.Lists.Provisioning;
 
@@ -11,25 +13,33 @@ public sealed class ProvisioningOrchestrator : IProvisioningOrchestrator
     private readonly IProvisioningOperationExecutor _operationExecutor;
     private readonly IDiagnosticsEmitter _diagnosticsEmitter;
     private readonly IMetricsEmitter _metricsEmitter;
+    private readonly IDistributedLockProvider _lockProvider;
+    private readonly IOperationalStatusStore _statusStore;
 
     public ProvisioningOrchestrator(
         ISchemaInventoryProvider schemaInventoryProvider,
         ISchemaDiffEngine schemaDiffEngine,
         IProvisioningOperationExecutor operationExecutor,
         IDiagnosticsEmitter diagnosticsEmitter,
-        IMetricsEmitter metricsEmitter)
+        IMetricsEmitter metricsEmitter,
+        IDistributedLockProvider? lockProvider = null,
+        IOperationalStatusStore? statusStore = null)
     {
         _schemaInventoryProvider = schemaInventoryProvider;
         _schemaDiffEngine = schemaDiffEngine;
         _operationExecutor = operationExecutor;
         _diagnosticsEmitter = diagnosticsEmitter;
         _metricsEmitter = metricsEmitter;
+        _lockProvider = lockProvider ?? new NoOpDistributedLockProvider();
+        _statusStore = statusStore ?? new InMemoryOperationalStatusStore();
     }
 
     public async Task<SchemaReconciliationPlan> BuildPlanAsync(
         string organizationKey,
         ListSchemaDefinition declaredSchema,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? listId = null,
+        bool enableNameFallback = true)
     {
         if (string.IsNullOrWhiteSpace(organizationKey))
         {
@@ -39,7 +49,12 @@ public sealed class ProvisioningOrchestrator : IProvisioningOrchestrator
         ArgumentNullException.ThrowIfNull(declaredSchema);
 
         var existingSchema = await _schemaInventoryProvider
-            .GetCurrentSchemaAsync(organizationKey, declaredSchema.ListName, cancellationToken)
+            .GetCurrentSchemaAsync(
+                organizationKey,
+                declaredSchema.ListName,
+                cancellationToken,
+                listId,
+                enableNameFallback)
             .ConfigureAwait(false);
 
         return _schemaDiffEngine.BuildPlan(declaredSchema, existingSchema);
@@ -49,7 +64,9 @@ public sealed class ProvisioningOrchestrator : IProvisioningOrchestrator
         string organizationKey,
         ListSchemaDefinition declaredSchema,
         ProvisioningExecutionMode mode,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? listId = null,
+        bool enableNameFallback = true)
     {
         if (string.IsNullOrWhiteSpace(organizationKey))
         {
@@ -58,7 +75,13 @@ public sealed class ProvisioningOrchestrator : IProvisioningOrchestrator
 
         ArgumentNullException.ThrowIfNull(declaredSchema);
 
-        var plan = await BuildPlanAsync(organizationKey, declaredSchema, cancellationToken).ConfigureAwait(false);
+        var plan = await BuildPlanAsync(
+                organizationKey,
+                declaredSchema,
+                cancellationToken,
+                listId,
+                enableNameFallback)
+            .ConfigureAwait(false);
         await _metricsEmitter.EmitProvisioningDriftAsync(
             new ProvisioningDriftMetric(
                 organizationKey,
@@ -72,6 +95,37 @@ public sealed class ProvisioningOrchestrator : IProvisioningOrchestrator
         var warnings = new List<string>();
         var errors = new List<string>();
         var results = new List<ProvisioningOperationResult>();
+        var listScope = listId ?? declaredSchema.ListName;
+
+        await using var lockHandle = await _lockProvider
+            .AcquireAsync(
+                new DistributedLockRequest(
+                    organizationKey,
+                    listScope,
+                    "provisioning.reconcile",
+                    TimeSpan.FromSeconds(30),
+                    TimeSpan.FromMilliseconds(250)),
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (lockHandle.Outcome != DistributedLockOutcome.Acquired)
+        {
+            var message = lockHandle.Message ?? "Provisioning reconcile skipped because the distributed lock could not be acquired.";
+            warnings.Add(message);
+            await _diagnosticsEmitter.EmitAsync(
+                new DiagnosticsEvent(
+                    "provisioning.reconcile.lock",
+                    organizationKey,
+                    SiteId: null,
+                    listScope,
+                    declaredSchema.ModelName,
+                    TimeSpan.Zero,
+                    DiagnosticsSeverity.Warning,
+                    message,
+                    FrameworkErrorCategory.GraphTransientFailure),
+                cancellationToken).ConfigureAwait(false);
+
+            return new ProvisioningResult(mode, results, warnings, errors);
+        }
 
         foreach (var operation in plan.Operations)
         {
@@ -174,7 +228,12 @@ public sealed class ProvisioningOrchestrator : IProvisioningOrchestrator
             try
             {
                 execution = await _operationExecutor
-                    .ExecuteAsync(organizationKey, operation, cancellationToken)
+                    .ExecuteAsync(
+                        organizationKey,
+                        operation,
+                        cancellationToken,
+                        listId,
+                        enableNameFallback)
                     .ConfigureAwait(false);
             }
             catch (HttpRequestException ex)
@@ -237,6 +296,13 @@ public sealed class ProvisioningOrchestrator : IProvisioningOrchestrator
                     cancellationToken).ConfigureAwait(false);
             }
         }
+
+        await _statusStore.RecordProvisioningAsync(
+            organizationKey,
+            listScope,
+            driftCount: plan.Operations.Count(operation => operation.OperationType != SchemaReconciliationOperationType.NoOp),
+            DateTimeOffset.UtcNow,
+            cancellationToken).ConfigureAwait(false);
 
         return new ProvisioningResult(mode, results, warnings, errors);
     }
