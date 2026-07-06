@@ -181,3 +181,8 @@ dotnet restore
 dotnet build JamLabs.SharePoint.Lists.sln
 dotnet test JamLabs.SharePoint.Lists.sln
 ```
+
+## License
+
+This project is licensed under the GNU General Public License v3.0 or later
+(`GPL-3.0-or-later`). See `LICENSE` for the full text.

@@ -7,7 +7,7 @@
     <Company>JamLabs</Company>
     <RepositoryUrl>https://github.com/Dostoy1024/JamLabs.SharePoint.Lists</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/Dostoy1024/JamLabs.SharePoint.Lists</PackageProjectUrl>
     <PackageTags>sharepoint;sharepoint-online;graph;lists;sync</PackageTags>
   </PropertyGroup>
