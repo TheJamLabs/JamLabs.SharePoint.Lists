@@ -21,8 +21,8 @@ public sealed class SharePointSyncEngine
         var leftItems = await left.GetAllAsync(cancellationToken).ConfigureAwait(false);
         var rightItems = await right.GetAllAsync(cancellationToken).ConfigureAwait(false);
 
-        var leftMap = leftItems.ToDictionary(options.KeySelector, StringComparer.OrdinalIgnoreCase);
-        var rightMap = rightItems.ToDictionary(options.KeySelector, StringComparer.OrdinalIgnoreCase);
+        var leftMap = ToKeyedMap(leftItems, options.KeySelector, "left");
+        var rightMap = ToKeyedMap(rightItems, options.KeySelector, "right");
         var keys = leftMap.Keys.Union(rightMap.Keys, StringComparer.OrdinalIgnoreCase).OrderBy(key => key, StringComparer.OrdinalIgnoreCase);
 
         var addedToLeft = new List<SyncDifference<T>>();
@@ -106,5 +106,27 @@ public sealed class SharePointSyncEngine
             deletedFromLeft,
             deletedFromRight,
             conflicts);
+    }
+
+    private static Dictionary<string, T> ToKeyedMap<T>(
+        IReadOnlyList<T> items,
+        Func<T, string> keySelector,
+        string sideName)
+    {
+        var map = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in items)
+        {
+            var key = keySelector(item);
+            if (!map.TryAdd(key, item))
+            {
+                // A sync run must be one item per key; surface the offending key explicitly
+                // instead of an opaque ArgumentException from ToDictionary.
+                throw new ArgumentException(
+                    $"The {sideName} endpoint returned multiple items with the key '{key}'; a sync run requires one item per key.",
+                    nameof(items));
+            }
+        }
+
+        return map;
     }
 }

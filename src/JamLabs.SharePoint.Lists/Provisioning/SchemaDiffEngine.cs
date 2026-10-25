@@ -4,6 +4,9 @@ namespace JamLabs.SharePoint.Lists.Provisioning;
 
 public sealed class SchemaDiffEngine : ISchemaDiffEngine
 {
+    // ASCII unit separator: choice values may contain '|', so the split-safe delimiter wins.
+    private const char ChoiceSeparator = '\u001F';
+
     public SchemaReconciliationPlan BuildPlan(ListSchemaDefinition declaredSchema, ExistingListSchema? currentSchema)
     {
         ArgumentNullException.ThrowIfNull(declaredSchema);
@@ -42,16 +45,18 @@ public sealed class SchemaDiffEngine : ISchemaDiffEngine
                         ["lookupFieldInternalName"] = column.LookupFieldInternalName,
                         ["indexPolicy"] = column.IndexPolicy,
                         ["contentTypeId"] = column.ContentTypeId,
-                        ["choices"] = column.Choices is null ? null : string.Join("|", column.Choices),
+                        ["choices"] = column.Choices is null ? null : string.Join(ChoiceSeparator, column.Choices),
                     }));
             }
 
             return new SchemaReconciliationPlan(declaredSchema, operations, DateTimeOffset.UtcNow);
         }
 
-        var currentColumns = currentSchema.Columns.ToDictionary(
-            column => column.InternalName,
-            StringComparer.OrdinalIgnoreCase);
+        // Case-insensitive dedupe by internal name; on a malformed duplicate the first column wins
+        // instead of throwing and aborting the whole plan.
+        var currentColumns = currentSchema.Columns
+            .GroupBy(column => column.InternalName, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
 
         foreach (var declaredColumn in declaredSchema.Columns)
         {
@@ -75,7 +80,7 @@ public sealed class SchemaDiffEngine : ISchemaDiffEngine
                         ["lookupFieldInternalName"] = declaredColumn.LookupFieldInternalName,
                         ["indexPolicy"] = declaredColumn.IndexPolicy,
                         ["contentTypeId"] = declaredColumn.ContentTypeId,
-                        ["choices"] = declaredColumn.Choices is null ? null : string.Join("|", declaredColumn.Choices),
+                        ["choices"] = declaredColumn.Choices is null ? null : string.Join(ChoiceSeparator, declaredColumn.Choices),
                     }));
                 continue;
             }
@@ -166,6 +171,25 @@ public sealed class SchemaDiffEngine : ISchemaDiffEngine
                 details["lookupFieldInternalName.to"] = declaredColumn.LookupFieldInternalName;
             }
 
+            var declaredContentTypeId = declaredColumn.ContentTypeId ?? string.Empty;
+            var currentContentTypeId = currentColumn.ContentTypeId ?? string.Empty;
+            if (!string.Equals(declaredContentTypeId, currentContentTypeId, StringComparison.OrdinalIgnoreCase))
+            {
+                needsUpdate = true;
+                isBreaking = true;
+                details["contentTypeId.from"] = currentColumn.ContentTypeId;
+                details["contentTypeId.to"] = declaredColumn.ContentTypeId;
+            }
+
+            var declaredIndexPolicy = declaredColumn.IndexPolicy ?? string.Empty;
+            var currentIndexPolicy = currentColumn.IndexPolicy ?? string.Empty;
+            if (!string.Equals(declaredIndexPolicy, currentIndexPolicy, StringComparison.OrdinalIgnoreCase))
+            {
+                needsUpdate = true;
+                details["indexPolicy.from"] = currentColumn.IndexPolicy;
+                details["indexPolicy.to"] = declaredColumn.IndexPolicy;
+            }
+
             if (!needsUpdate)
             {
                 operations.Add(new SchemaReconciliationOperation(
@@ -181,6 +205,10 @@ public sealed class SchemaDiffEngine : ISchemaDiffEngine
                 continue;
             }
 
+            // The executor needs the target type to place type-specific properties (e.g. lookup
+            // allowMultipleValues vs personOrGroup allowMultipleSelection) in the update payload.
+            details["columnType"] = declaredColumn.ColumnType.ToString();
+
             operations.Add(new SchemaReconciliationOperation(
                 declaredSchema.ListName,
                 declaredColumn.InternalName,
@@ -190,6 +218,32 @@ public sealed class SchemaDiffEngine : ISchemaDiffEngine
                 IsBreaking: isBreaking,
                 IsAllowedInApplyNonBreaking: !isBreaking,
                 details));
+        }
+
+        var declaredInternalNames = declaredSchema.Columns
+            .GroupBy(column => column.InternalName, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var currentColumn in currentSchema.Columns)
+        {
+            if (declaredInternalNames.Contains(currentColumn.InternalName))
+            {
+                continue;
+            }
+
+            operations.Add(new SchemaReconciliationOperation(
+                declaredSchema.ListName,
+                currentColumn.InternalName,
+                SchemaReconciliationOperationType.DeleteColumn,
+                IsBreaking: true,
+                IsAllowedInApplyNonBreaking: false,
+                new Dictionary<string, string?>
+                {
+                    ["columnType"] = currentColumn.ColumnType.ToString(),
+                    ["isIndexed"] = currentColumn.IsIndexed.ToString(),
+                    ["reason"] = "Column exists in the list but is not part of the declared schema; it would be deleted.",
+                }));
         }
 
         return new SchemaReconciliationPlan(declaredSchema, operations, DateTimeOffset.UtcNow);

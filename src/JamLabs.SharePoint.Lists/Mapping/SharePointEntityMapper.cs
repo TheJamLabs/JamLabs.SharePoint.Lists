@@ -216,7 +216,11 @@ public sealed class SharePointEntityMapper
 
         if (targetType == typeof(string[]))
         {
-            return element.EnumerateArray().Select(item => item.GetString() ?? string.Empty).ToArray();
+            // Multi-value fields may contain explicit null elements; preserve them
+            // so callers can distinguish "no value" from an empty-string value.
+            return element.EnumerateArray()
+                .Select(item => item.ValueKind == JsonValueKind.Null ? null : item.GetString())
+                .ToArray();
         }
 
         if (targetType.IsEnum)

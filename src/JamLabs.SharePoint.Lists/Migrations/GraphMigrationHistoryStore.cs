@@ -35,7 +35,7 @@ public sealed class GraphMigrationHistoryStore : IMigrationHistoryStore
     {
         var context = await CreateContextAsync(organizationKey, cancellationToken).ConfigureAwait(false);
         var historyListId = await ResolveHistoryListIdAsync(organizationKey, context, cancellationToken).ConfigureAwait(false);
-        var rows = await GetRowsAsync(context, historyListId, cancellationToken).ConfigureAwait(false);
+        var rows = await GetRowsAsync(context, historyListId, organizationKey, listName, cancellationToken).ConfigureAwait(false);
         return rows
             .Select(row => row.Entry)
             .Where(entry =>
@@ -92,7 +92,7 @@ public sealed class GraphMigrationHistoryStore : IMigrationHistoryStore
             return;
         }
 
-        var rows = await GetRowsAsync(context, historyListId, cancellationToken).ConfigureAwait(false);
+        var rows = await GetRowsAsync(context, historyListId, organizationKey, listName, cancellationToken).ConfigureAwait(false);
         var scopeRows = rows
             .Where(row =>
                 string.Equals(row.Entry.OrganizationKey, organizationKey, StringComparison.OrdinalIgnoreCase) &&
@@ -140,23 +140,64 @@ public sealed class GraphMigrationHistoryStore : IMigrationHistoryStore
     private async Task<IReadOnlyList<HistoryRow>> GetRowsAsync(
         GraphContext context,
         string historyListId,
+        string organizationKey,
+        string listName,
         CancellationToken cancellationToken)
     {
-        var (payload, _) = await SendGraphAsync(
-                context,
-                HttpMethod.Get,
-                $"{BuildItemsUri(context.Options.SiteId, historyListId)}?$expand=fields",
-                cancellationToken)
-            .ConfigureAwait(false);
+        // Scope the read server-side so one organization's history does not pull every
+        // organization's rows from the shared history list; callers keep their in-memory
+        // scope filter as a second line of defence.
+        var itemsUri = BuildItemsUri(context.Options.SiteId, historyListId);
+        var scopedUrl = itemsUri + "?$expand=fields" + BuildScopeFilter(organizationKey, listName);
 
-        using var document = JsonDocument.Parse(payload);
-        if (!document.RootElement.TryGetProperty("value", out var value) ||
-            value.ValueKind != JsonValueKind.Array)
+        try
         {
-            return Array.Empty<HistoryRow>();
+            return await ReadItemsPagesAsync(context, scopedUrl, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.BadRequest)
+        {
+            // A history list created outside this library may not expose filterable
+            // OrganizationKey/ListName columns; fall back to the unscoped read, which
+            // the callers still narrow to scope in memory.
+            var unscopedUrl = itemsUri + "?$expand=fields";
+            return await ReadItemsPagesAsync(context, unscopedUrl, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<IReadOnlyList<HistoryRow>> ReadItemsPagesAsync(
+        GraphContext context,
+        string firstPageUrl,
+        CancellationToken cancellationToken)
+    {
+        var rows = new List<HistoryRow>();
+        string? pageUrl = firstPageUrl;
+        while (pageUrl is not null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (payload, _) = await SendGraphAsync(
+                    context,
+                    HttpMethod.Get,
+                    pageUrl,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            using var document = JsonDocument.Parse(payload);
+            rows.AddRange(ParseItemsPage(document.RootElement));
+            pageUrl = TryGetString(document.RootElement, "@odata.nextLink");
         }
 
+        return rows;
+    }
+
+    private static List<HistoryRow> ParseItemsPage(JsonElement root)
+    {
         var rows = new List<HistoryRow>();
+        if (!root.TryGetProperty("value", out var value) ||
+            value.ValueKind != JsonValueKind.Array)
+        {
+            return rows;
+        }
+
         foreach (var element in value.EnumerateArray())
         {
             var itemId = TryGetString(element, "id");
@@ -177,6 +218,13 @@ public sealed class GraphMigrationHistoryStore : IMigrationHistoryStore
         }
 
         return rows;
+    }
+
+    private static string BuildScopeFilter(string organizationKey, string listName)
+    {
+        static string Quote(string value) => $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
+
+        return $"&$filter=OrganizationKey eq {Quote(organizationKey)} and ListName eq {Quote(listName)}";
     }
 
     private async Task<string> ResolveHistoryListIdAsync(

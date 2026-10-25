@@ -46,7 +46,7 @@ public static class DependencyInjection
         configure(builder);
         var configurationSet = builder.Build();
 
-        services.AddSingleton(new SharePointListOptionsValidator());
+        services.AddSingleton<SharePointListOptionsValidator>();
         services.AddSingleton<ISharePointConfigurationRegistry>(provider =>
             new SharePointConfigurationRegistry(
                 configurationSet,

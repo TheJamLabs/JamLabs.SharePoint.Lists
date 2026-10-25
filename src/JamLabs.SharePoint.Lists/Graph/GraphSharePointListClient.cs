@@ -78,9 +78,20 @@ public sealed class GraphSharePointListClient : IGraphListClient
             HttpMethod.Patch,
             BuildItemFieldsUri(item.ItemId),
             cancellationToken,
-            updatePayload).ConfigureAwait(false);
+            updatePayload,
+            etag: item.ETag).ConfigureAwait(false);
 
-        await SendAndReadAsync(patchRequest, "graph.list.update-item", cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await SendAndReadAsync(patchRequest, "graph.list.update-item", cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
+        {
+            // If-Match failed: the item was modified by another process since it was read.
+            throw new InvalidOperationException(
+                $"Graph item {item.ItemId} was modified by another process; the update was rejected (412 precondition failed). Re-read the item and retry.",
+                ex);
+        }
 
         using var fetchRequest = await CreateRequestAsync(
             HttpMethod.Get,
@@ -108,12 +119,21 @@ public sealed class GraphSharePointListClient : IGraphListClient
         HttpMethod method,
         string requestUri,
         CancellationToken cancellationToken,
-        string? content = null)
+        string? content = null,
+        string? etag = null)
     {
         var request = new HttpRequestMessage(method, BuildRequestUri(requestUri));
         var accessToken = await _accessTokenProvider.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+        if (etag is not null)
+        {
+            // If-Match guards PATCH against lost updates when another process writes the same item.
+            // The header must be added as a raw value because HttpRequestHeaders.IfMatch is read-only.
+            var etagValue = etag.Trim('"');
+            request.Headers.TryAddWithoutValidation("If-Match", $"\"{etagValue}\"");
+        }
 
         if (content is not null)
         {

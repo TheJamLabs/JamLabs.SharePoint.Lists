@@ -2,7 +2,6 @@ using Microsoft.Extensions.Logging;
 using JamLabs.SharePoint.Lists.Diagnostics;
 using JamLabs.SharePoint.Lists.Graph;
 using JamLabs.SharePoint.Lists.Mapping;
-using JamLabs.SharePoint.Lists.Metadata;
 using JamLabs.SharePoint.Lists.Options;
 
 namespace JamLabs.SharePoint.Lists.Repositories;
@@ -13,20 +12,17 @@ public sealed class SharePointListRepositoryFactory : ISharePointListRepositoryF
     private readonly IGraphListClientFactory _graphListClientFactory;
     private readonly ILoggerFactory _loggerFactory;
     private readonly SharePointEntityMapper _mapper;
-    private readonly SharePointModelMetadataProvider _metadataProvider;
     private readonly IDiagnosticsEmitter _diagnosticsEmitter;
 
     public SharePointListRepositoryFactory(
         ISharePointConfigurationRegistry configurationRegistry,
         IGraphListClientFactory graphListClientFactory,
-        SharePointModelMetadataProvider metadataProvider,
         IDiagnosticsEmitter diagnosticsEmitter,
         SharePointEntityMapper mapper,
         ILoggerFactory loggerFactory)
     {
         _configurationRegistry = configurationRegistry;
         _graphListClientFactory = graphListClientFactory;
-        _metadataProvider = metadataProvider;
         _diagnosticsEmitter = diagnosticsEmitter;
         _mapper = mapper;
         _loggerFactory = loggerFactory;
@@ -72,7 +68,6 @@ public sealed class SharePointListRepositoryFactory : ISharePointListRepositoryF
             return binding.ListId;
         }
 
-        _ = _metadataProvider.GetMetadata<T>();
         return _configurationRegistry.GetListIdForModel(organizationKey, typeof(T));
     }
 }

@@ -86,7 +86,14 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         }
 
         CacheListId(organizationKey, listName, list.Id);
-        var columns = await GetColumnsAsync(context, list.Id, cancellationToken).ConfigureAwait(false);
+        var columns = await ExecuteWithStaleListIdRecoveryAsync(
+                organizationKey,
+                context,
+                listName,
+                list.Id,
+                (id, ct) => GetColumnsAsync(context, id, ct),
+                cancellationToken)
+            .ConfigureAwait(false);
         return new ExistingListSchema(list.DisplayName ?? listName, columns);
     }
 
@@ -211,12 +218,19 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         string? correlationId;
         try
         {
-            (_, correlationId) = await SendGraphAsync(
-                context,
-                HttpMethod.Post,
-                $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(resolvedListId)}/columns",
-                cancellationToken,
-                JsonSerializer.Serialize(payload, SerializerOptions)).ConfigureAwait(false);
+            (_, correlationId) = await ExecuteWithStaleListIdRecoveryAsync(
+                    organizationKey,
+                    context,
+                    operation.ListName,
+                    resolvedListId,
+                    (id, ct) => SendGraphAsync(
+                        context,
+                        HttpMethod.Post,
+                        $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(id)}/columns",
+                        ct,
+                        JsonSerializer.Serialize(payload, SerializerOptions)),
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
         {
@@ -253,12 +267,6 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
                 enableNameFallback,
                 cancellationToken)
             .ConfigureAwait(false);
-        var columnId = await ResolveColumnIdAsync(context, resolvedListId, operation.ColumnName, cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(columnId))
-        {
-            throw new InvalidOperationException(
-                $"Column '{operation.ColumnName}' was not found in list '{operation.ListName}'.");
-        }
 
         var payload = BuildUpdateColumnPayload(operation);
         if (payload.Count == 0)
@@ -269,12 +277,29 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
                 Message: $"No mutable properties changed for '{operation.ColumnName}'.");
         }
 
-        var (_, correlationId) = await SendGraphAsync(
-            context,
-            HttpMethod.Patch,
-            $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(resolvedListId)}/columns/{Uri.EscapeDataString(columnId)}",
-            cancellationToken,
-            JsonSerializer.Serialize(payload, SerializerOptions)).ConfigureAwait(false);
+        var (_, correlationId) = await ExecuteWithStaleListIdRecoveryAsync(
+                organizationKey,
+                context,
+                operation.ListName,
+                resolvedListId,
+                async (id, ct) =>
+                {
+                    var columnId = await ResolveColumnIdAsync(context, id, operation.ColumnName!, ct).ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(columnId))
+                    {
+                        throw new InvalidOperationException(
+                            $"Column '{operation.ColumnName}' was not found in list '{operation.ListName}'.");
+                    }
+
+                    return await SendGraphAsync(
+                        context,
+                        HttpMethod.Patch,
+                        $"sites/{Uri.EscapeDataString(context.Options.SiteId)}/lists/{Uri.EscapeDataString(id)}/columns/{Uri.EscapeDataString(columnId)}",
+                        ct,
+                        JsonSerializer.Serialize(payload, SerializerOptions)).ConfigureAwait(false);
+                },
+                cancellationToken)
+            .ConfigureAwait(false);
 
         return new ProvisioningExecutionOutcome(
             ProvisioningOperationStatus.Applied,
@@ -312,6 +337,31 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
 
         _listIdCache[cacheKey] = list.Id;
         return list.Id;
+    }
+
+    private async Task<T> ExecuteWithStaleListIdRecoveryAsync<T>(
+        string organizationKey,
+        GraphContext context,
+        string listName,
+        string listId,
+        Func<string, CancellationToken, Task<T>> action,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await action(listId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            // A cached list ID can outlive the list it resolves to; drop the cache entry,
+            // re-resolve by name, and retry once with the fresh ID.
+            var cacheKey = BuildListCacheKey(organizationKey, listName);
+            _listIdCache.TryRemove(cacheKey, out _);
+            var freshList = await FindListByNameAsync(context, listName, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"List '{listName}' was not found after a stale list ID was detected.");
+            _listIdCache[cacheKey] = freshList.Id;
+            return await action(freshList.Id, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task<string?> ResolveColumnIdAsync(
@@ -390,6 +440,8 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
                                          ?? TryGetNestedBoolean(column, "lookup", "allowMultipleValues");
             var lookupListId = TryGetNestedString(column, "lookup", "listId");
             var lookupField = TryGetNestedString(column, "lookup", "columnName");
+            var indexPolicy = TryGetString(column, "indexPolicy");
+            var contentTypeId = TryGetFirstContentTypeId(column);
 
             results.Add(new ExistingColumnSchema(
                 internalName,
@@ -400,7 +452,9 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
                 isUnique,
                 allowMultipleSelection,
                 lookupListId,
-                lookupField));
+                lookupField,
+                indexPolicy,
+                contentTypeId));
         }
 
         return results;
@@ -517,10 +571,23 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         if (operation.Details.TryGetValue("allowMultipleSelection.to", out var allowMultipleTo) &&
             bool.TryParse(allowMultipleTo, out var allowMultiple))
         {
-            payload["personOrGroup"] = new Dictionary<string, object?>
+            // Lookup columns use 'allowMultipleValues'; person-or-group columns use
+            // 'allowMultipleSelection' — the target type decides which property applies.
+            var columnType = ParseColumnType(operation.Details, "columnType");
+            if (columnType == SharePointColumnType.Lookup)
             {
-                ["allowMultipleSelection"] = allowMultiple,
-            };
+                payload["lookup"] = new Dictionary<string, object?>
+                {
+                    ["allowMultipleValues"] = allowMultiple,
+                };
+            }
+            else
+            {
+                payload["personOrGroup"] = new Dictionary<string, object?>
+                {
+                    ["allowMultipleSelection"] = allowMultiple,
+                };
+            }
         }
 
         if (operation.Details.TryGetValue("defaultValue.to", out var defaultTo))
@@ -601,7 +668,9 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             return Array.Empty<string>();
         }
 
-        return choices.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        // The diff engine joins choices with the ASCII unit separator (choice values may
+        // contain '|'), so split on the same delimiter to round-trip faithfully.
+        return choices.Split('\u001F', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     }
 
     private static SharePointColumnType ParseColumnType(IReadOnlyDictionary<string, string?> details, string key)
@@ -673,6 +742,26 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         if (defaultValue.TryGetProperty("value", out var value))
         {
             return value.ValueKind == JsonValueKind.String ? value.GetString() : value.GetRawText();
+        }
+
+        return null;
+    }
+
+    private static string? TryGetFirstContentTypeId(JsonElement column)
+    {
+        if (!column.TryGetProperty("contentTypes", out var contentTypes) ||
+            contentTypes.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        foreach (var content in contentTypes.EnumerateArray())
+        {
+            var value = TryGetString(content, "id");
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value;
+            }
         }
 
         return null;

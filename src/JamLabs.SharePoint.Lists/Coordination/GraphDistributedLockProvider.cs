@@ -49,10 +49,16 @@ public sealed class GraphDistributedLockProvider : IDistributedLockProvider
                 var created = await TryCreateLockAsync(options, token, lockListId, lockKey, ownerId, cancellationToken).ConfigureAwait(false);
                 if (created.itemId is not null)
                 {
-                    return new DistributedLockHandle(
-                        DistributedLockOutcome.Acquired,
-                        ownerId,
-                        releaseAsync: () => ReleaseAsync(options, token, lockListId, created.itemId, cancellationToken));
+                    // Graph list-item creates are not atomic, so re-validate: the earliest unexpired
+                    // row is authoritative and a concurrent creator can race the same create window.
+                    var winner = await FindActiveLockAsync(options, token, lockListId, lockKey, cancellationToken).ConfigureAwait(false);
+                    if (string.Equals(winner.itemId, created.itemId, StringComparison.Ordinal))
+                    {
+                        return new DistributedLockHandle(
+                            DistributedLockOutcome.Acquired,
+                            ownerId,
+                            releaseAsync: () => ReleaseAsync(options, token, lockListId, created.itemId, cancellationToken));
+                    }
                 }
             }
 
@@ -73,9 +79,12 @@ public sealed class GraphDistributedLockProvider : IDistributedLockProvider
         string token,
         CancellationToken cancellationToken)
     {
+        // Escape single quotes so a lock-list name containing an apostrophe cannot break the OData $filter.
+        var escapedFilterName = _options.LockListName.Replace("'", "''");
         using var response = await SendAsync(
+            options,
             HttpMethod.Get,
-            $"sites/{Uri.EscapeDataString(options.SiteId)}/lists?$filter=displayName eq '{_options.LockListName}'",
+            $"sites/{Uri.EscapeDataString(options.SiteId)}/lists?$filter=displayName eq '{escapedFilterName}'",
             token,
             null,
             cancellationToken).ConfigureAwait(false);
@@ -88,65 +97,121 @@ public sealed class GraphDistributedLockProvider : IDistributedLockProvider
             return id.GetString() ?? throw new InvalidOperationException("Lock list id was null.");
         }
 
-        using var createResponse = await SendAsync(
-            HttpMethod.Post,
-            $"sites/{Uri.EscapeDataString(options.SiteId)}/lists",
-            token,
-            JsonSerializer.Serialize(new
-            {
-                displayName = _options.LockListName,
-                list = new { template = "genericList" },
-            }),
-            cancellationToken).ConfigureAwait(false);
-        createResponse.EnsureSuccessStatusCode();
-        await using var createStream = await createResponse.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var createDocument = await JsonDocument.ParseAsync(createStream, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return createDocument.RootElement.GetProperty("id").GetString()
-               ?? throw new InvalidOperationException("Lock list creation did not return an id.");
+        try
+        {
+            using var createResponse = await SendAsync(
+                options,
+                HttpMethod.Post,
+                $"sites/{Uri.EscapeDataString(options.SiteId)}/lists",
+                token,
+                JsonSerializer.Serialize(new
+                {
+                    displayName = _options.LockListName,
+                    list = new { template = "genericList" },
+                }),
+                cancellationToken).ConfigureAwait(false);
+            createResponse.EnsureSuccessStatusCode();
+            await using var createStream = await createResponse.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            using var createDocument = await JsonDocument.ParseAsync(createStream, cancellationToken: cancellationToken).ConfigureAwait(false);
+            return createDocument.RootElement.GetProperty("id").GetString()
+                   ?? throw new InvalidOperationException("Lock list creation did not return an id.");
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
+        {
+            // A concurrent request created the list between the check and the create; re-resolve it.
+            return await ResolveLockListIdAsync(options, token, cancellationToken).ConfigureAwait(false);
+        }
     }
 
-    private async Task<(string? itemId, DateTimeOffset? expiresAt)> FindActiveLockAsync(
+    private async Task<(string? itemId, DateTimeOffset? expiresAt, string? ownerId)> FindActiveLockAsync(
         SharePointListOptions options,
         string token,
         string lockListId,
         string lockKey,
         CancellationToken cancellationToken)
     {
+        // Escape single quotes so a lock key containing an apostrophe cannot break the OData $filter.
+        var escapedLockKey = lockKey.Replace("'", "''");
         using var response = await SendAsync(
+            options,
             HttpMethod.Get,
-            $"sites/{Uri.EscapeDataString(options.SiteId)}/lists/{Uri.EscapeDataString(lockListId)}/items?$expand=fields($select=Title,{_options.ExpiresAtFieldName})",
+            $"sites/{Uri.EscapeDataString(options.SiteId)}/lists/{Uri.EscapeDataString(lockListId)}/items?$filter=Title eq '{escapedLockKey}'&$expand=fields($select=Title,JamLabsOwnerId,{_options.ExpiresAtFieldName})",
             token,
             null,
             cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        var now = DateTimeOffset.UtcNow;
+        string? bestItemId = null;
+        DateTimeOffset? bestExpiresAt = null;
+        string? bestOwnerId = null;
         foreach (var item in document.RootElement.GetProperty("value").EnumerateArray())
         {
-            if (!item.TryGetProperty("fields", out var fields))
-            {
-                continue;
-            }
-
-            if (!fields.TryGetProperty("Title", out var titleProp))
-            {
-                continue;
-            }
-
-            if (!string.Equals(titleProp.GetString(), lockKey, StringComparison.Ordinal))
+            if (!item.TryGetProperty("fields", out var fields) ||
+                !item.TryGetProperty("id", out var id))
             {
                 continue;
             }
 
             var expiresAt = GetDateTimeOffset(fields, _options.ExpiresAtFieldName);
-            if (expiresAt is null || expiresAt > DateTimeOffset.UtcNow)
+            if (expiresAt is null || expiresAt <= now)
             {
-                var itemId = item.GetProperty("id").GetString();
-                return (itemId, expiresAt);
+                // Remove expired leases while scanning so the lock list does not grow without bound.
+                await CleanupExpiredItemAsync(options, token, lockListId, id.GetString(), cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            var itemId = id.GetString();
+            var activeOwnerId = fields.TryGetProperty("JamLabsOwnerId", out var owner)
+                ? owner.GetString()
+                : null;
+
+            // Among unexpired rows the earliest lease wins, so concurrent creators cannot both hold.
+            if (bestExpiresAt is null
+                || expiresAt < bestExpiresAt.Value
+                || (expiresAt == bestExpiresAt.Value && itemId is not null && string.CompareOrdinal(itemId, bestItemId) < 0))
+            {
+                bestItemId = itemId;
+                bestExpiresAt = expiresAt;
+                bestOwnerId = activeOwnerId;
             }
         }
 
-        return (null, null);
+        return (bestItemId, bestExpiresAt, bestOwnerId);
+    }
+
+    private async Task CleanupExpiredItemAsync(
+        SharePointListOptions options,
+        string token,
+        string lockListId,
+        string? itemId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            return;
+        }
+
+        try
+        {
+            using var response = await SendAsync(
+                options,
+                HttpMethod.Delete,
+                $"sites/{Uri.EscapeDataString(options.SiteId)}/lists/{Uri.EscapeDataString(lockListId)}/items/{Uri.EscapeDataString(itemId)}",
+                token,
+                null,
+                cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.NotFound)
+            {
+                response.EnsureSuccessStatusCode();
+            }
+        }
+        catch (Exception)
+        {
+            // Best-effort cleanup only; a stale item that cannot be removed must not fail acquisition.
+        }
     }
 
     private async Task<(string? itemId, HttpStatusCode statusCode)> TryCreateLockAsync(
@@ -159,6 +224,7 @@ public sealed class GraphDistributedLockProvider : IDistributedLockProvider
     {
         var expiresAt = DateTimeOffset.UtcNow + _options.LeaseDuration;
         using var response = await SendAsync(
+            options,
             HttpMethod.Post,
             $"sites/{Uri.EscapeDataString(options.SiteId)}/lists/{Uri.EscapeDataString(lockListId)}/items",
             token,
@@ -191,6 +257,7 @@ public sealed class GraphDistributedLockProvider : IDistributedLockProvider
         CancellationToken cancellationToken)
     {
         using var response = await SendAsync(
+            options,
             HttpMethod.Delete,
             $"sites/{Uri.EscapeDataString(options.SiteId)}/lists/{Uri.EscapeDataString(lockListId)}/items/{Uri.EscapeDataString(itemId)}",
             token,
@@ -204,6 +271,7 @@ public sealed class GraphDistributedLockProvider : IDistributedLockProvider
     }
 
     private async Task<HttpResponseMessage> SendAsync(
+        SharePointListOptions options,
         HttpMethod method,
         string uri,
         string token,
@@ -211,7 +279,7 @@ public sealed class GraphDistributedLockProvider : IDistributedLockProvider
         CancellationToken cancellationToken)
     {
         var client = _httpClientFactory.CreateClient("JamLabs.SharePoint.Lists.Graph");
-        using var request = new HttpRequestMessage(method, uri);
+        using var request = new HttpRequestMessage(method, BuildRequestUri(uri, options.BaseUrl));
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         if (jsonPayload is not null)
         {
@@ -219,6 +287,16 @@ public sealed class GraphDistributedLockProvider : IDistributedLockProvider
         }
 
         return await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static Uri BuildRequestUri(string requestUri, string baseUrl)
+    {
+        if (Uri.TryCreate(requestUri, UriKind.Absolute, out var absoluteUri))
+        {
+            return absoluteUri;
+        }
+
+        return new Uri(new Uri(baseUrl.TrimEnd('/') + "/"), requestUri.TrimStart('/'));
     }
 
     private static DateTimeOffset? GetDateTimeOffset(JsonElement element, string propertyName)

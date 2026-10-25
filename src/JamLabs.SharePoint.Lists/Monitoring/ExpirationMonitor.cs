@@ -57,18 +57,31 @@ public sealed class ExpirationMonitor
 
         if (!string.IsNullOrWhiteSpace(options.CertificateThumbprint))
         {
-            var certificate = FindCertificate(options, options.CertificateThumbprint);
-            if (certificate is null)
+            try
             {
+                var certificate = FindCertificate(options, options.CertificateThumbprint);
+                if (certificate is null)
+                {
+                    alerts.Add(new ExpirationAlert(
+                        ExpirationAlertSeverity.Error,
+                        "certificate-missing",
+                        $"Certificate '{options.CertificateThumbprint}' was not found in {options.CertificateStoreLocation}\\{options.CertificateStoreName}.",
+                        null));
+                }
+                else
+                {
+                    AddExpiryAlert(alerts, current, certificate.NotAfter, options.ExpirationWarningDays, "certificate", "Client certificate");
+                }
+            }
+            catch (Exception ex)
+            {
+                // Store access can fail (permissions, missing store location); report it
+                // as an alert instead of crashing the whole monitoring pass.
                 alerts.Add(new ExpirationAlert(
                     ExpirationAlertSeverity.Error,
-                    "certificate-missing",
-                    $"Certificate '{options.CertificateThumbprint}' was not found in {options.CertificateStoreLocation}\\{options.CertificateStoreName}.",
+                    "certificate-store-unreadable",
+                    $"Certificate store '{options.CertificateStoreName}\\{options.CertificateStoreLocation}' could not be opened: {ex.Message}",
                     null));
-            }
-            else
-            {
-                AddExpiryAlert(alerts, current, certificate.NotAfter, options.ExpirationWarningDays, "certificate", "Client certificate");
             }
         }
 

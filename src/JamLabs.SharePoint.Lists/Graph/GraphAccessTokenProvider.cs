@@ -30,8 +30,8 @@ public sealed class GraphAccessTokenProvider : IGraphAccessTokenProvider
         if (_options.UseManagedIdentity)
         {
             return string.IsNullOrWhiteSpace(_options.ManagedIdentityClientId)
-                ? new ManagedIdentityCredential()
-                : new ManagedIdentityCredential(_options.ManagedIdentityClientId);
+                ? new ManagedIdentityCredential(ManagedIdentityId.SystemAssigned)
+                : new ManagedIdentityCredential(ManagedIdentityId.FromUserAssignedClientId(_options.ManagedIdentityClientId));
         }
 
         if (!string.IsNullOrWhiteSpace(_options.ClientSecret))

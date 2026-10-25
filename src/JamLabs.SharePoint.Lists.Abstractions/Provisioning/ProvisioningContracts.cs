@@ -24,6 +24,7 @@ public enum SchemaReconciliationOperationType
     CreateList,
     CreateColumn,
     UpdateColumn,
+    DeleteColumn,
     NoOp,
     Conflict,
 }
@@ -68,7 +69,9 @@ public sealed record ExistingColumnSchema(
     bool IsUnique = false,
     bool? AllowMultipleSelection = null,
     string? LookupListId = null,
-    string? LookupFieldInternalName = null);
+    string? LookupFieldInternalName = null,
+    string? IndexPolicy = null,
+    string? ContentTypeId = null);
 
 public sealed record ExistingListSchema(
     string ListName,
