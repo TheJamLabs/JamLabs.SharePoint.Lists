@@ -1,0 +1,20 @@
+# Normalize text files to LF in the repo and on checkout.
+# Prevents CRLF re-save noise in the working tree on Windows/macOS editors.
+* text=auto eol=lf
+
+# Explicit text (some tools ignore text=auto for these)
+*.cs text
+*.csproj text
+*.props text
+*.sln text
+*.md text
+*.yml text
+*.json text
+
+# Keep known binaries as binary
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.zip binary
+*.dll binary
