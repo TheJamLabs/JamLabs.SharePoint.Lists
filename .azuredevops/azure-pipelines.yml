@@ -1,3 +1,7 @@
+# KEEP IN SYNC with .github/workflows/ci.yml — the two pipelines must run the
+# same steps (restore, build Release, test, vulnerable-package audit, pack).
+# If you change one, change the other in the same PR (ADR-0006).
+
 trigger:
 - main
 
@@ -25,6 +29,9 @@ steps:
 
 - script: dotnet test JamLabs.SharePoint.Lists.sln --configuration $(buildConfiguration) --no-build
   displayName: Test
+
+- script: dotnet list package --vulnerable --include-transitive --project src/JamLabs.SharePoint.Lists/JamLabs.SharePoint.Lists.csproj
+  displayName: Vulnerable package audit
 
 - script: dotnet pack src/JamLabs.SharePoint.Lists/JamLabs.SharePoint.Lists.csproj --configuration $(buildConfiguration) --no-build --output $(Build.ArtifactStagingDirectory)/packages
   displayName: Pack runtime package
