@@ -2,8 +2,8 @@
 
 - Status: accepted (pipeline prepared; activation pending a human decision)
 - Date: 2026-12-12
-- Decided by: NuGet publishing preparation run (issue to be linked; user
-  directive: "yes but prep, don't activate until I say")
+- Decided by: NuGet publishing preparation run (PR #39; activation tracker
+  issue #38; user directive: "yes but prep, don't activate until I say")
 
 ## Context
 
