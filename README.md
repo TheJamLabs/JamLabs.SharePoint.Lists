@@ -197,7 +197,7 @@ Key subsystems and their folders in `src/JamLabs.SharePoint.Lists/`:
 
 | Subsystem | Folder | Role |
 |---|---|---|
-| Graph client | `Graph/` | `GraphSharePointListClient` over Graph v1.0 (CRUD, ETag, `@odata.nextLink` pagination); token providers (secret, certificate, managed identity) |
+| Graph client | `Graph/` | `GraphSharePointListClient` over Graph v1.0 (CRUD, ETag, `@odata.nextLink` pagination); token providers (secret, certificate, managed identity); resilience handler on the Graph HttpClient (ADR-0007) |
 | Repositories | `Repositories/` | generic `SharePointListRepository<T>` + factory, typed list bindings by `(org key, model)` |
 | Mapping / metadata | `Mapping/`, `Metadata/` | attribute-driven POCO ↔ item-document mapping |
 | Sync | `Sync/` | bidirectional diff engine + conflict resolution |
@@ -240,6 +240,13 @@ blocked unless explicitly approved — recorded in
 
 ## Operations (CI and assurance)
 
+- **Graph resilience** ([ADR-0007](docs/adr/ADR-0007-graph-resilience.md)):
+  the named Graph HttpClient carries a standard resilience handler — retry on
+  transient Graph failures (429 throttling with `Retry-After` honoured, 5xx,
+  socket faults) with exponential backoff + jitter (3 retries, 1 s base
+  delay), a circuit breaker (30% failure ratio), and 10 s per-attempt / 30 s
+  total timeouts. Defaults live in `GraphResilienceDefaults` and can be
+  overridden via `AddStandardGraphResilienceHandler(options => ...)`.
 - **Dual CI** ([ADR-0006](docs/adr/ADR-0006-dual-ci.md)): Azure DevOps
   (`.azuredevops/azure-pipelines.yml`) and GitHub Actions
   (`.github/workflows/ci.yml`) run identical steps — restore, build Release,

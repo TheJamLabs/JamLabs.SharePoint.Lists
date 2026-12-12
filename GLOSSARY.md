@@ -13,6 +13,7 @@ terms in names and prose.
 | **Schema diff** | The reconciliation plan produced by `SchemaDiffEngine` comparing a desired schema inventory against the live SharePoint schema; destructive entries require approval per ADR-0001. |
 | **Distributed lock** | A coordination primitive (`IDistributedLockProvider`) preventing concurrent schema/migration operations across processes; providers: File, Graph, NoOp (ADR-0003). |
 | **CAR** | Continuous Assurance Record — the dated JSON evidence record under `.agents/car/` written daily by `scripts/car/car-scan.py` and verified by `scripts/car/verifier.py` (ADR-0005). |
+| **Graph resilience policy** | The standard resilience handler (retry with exponential backoff + jitter, circuit breaker, timeouts) attached to the named Graph HttpClient; absorbs transient Graph failures (429, 5xx, socket faults) before they reach callers. Defaults and overrides in `GraphResilienceDefaults` (ADR-0007). |
 
 Related artifacts: ADRs in [`docs/adr/`](docs/adr/), pipeline contract in
 [`QWEN.md`](QWEN.md).

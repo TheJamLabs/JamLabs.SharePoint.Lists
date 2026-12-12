@@ -49,3 +49,27 @@ NuGet publishing pipeline — not implemented.
 Commits on `standards-gap-closure`: b94eabf (CI), 5f0e81f (CAR), 4438c97
 (metadata), 01fa316 (ledger), docs commit (GLOSSARY+ADRs), c5ca959 (test
 split + advisory coverage), d9d108a (hygiene + README).
+
+---
+
+# Implementation — Graph resilience run (R1)
+
+Run: risk-accepted debt R1 (issue #36). Branch: `graph-resilience`.
+Baseline verified before changes: `dotnet build -c Release` 0 errors;
+`dotnet test -c Release` 51/51 passed.
+
+## Work-list status
+
+| Item | Status | Files touched | Validation |
+|------|--------|---------------|------------|
+| Add `Microsoft.Extensions.Http.Resilience` 10.11.1 | done | `src/JamLabs.SharePoint.Lists/JamLabs.SharePoint.Lists.csproj` | restore OK; `dotnet list package --vulnerable --include-transitive` → no vulnerable packages |
+| Resilience handler on Graph HttpClient | done | `src/JamLabs.SharePoint.Lists/Graph/GraphResilienceDefaults.cs` (new), `Graph/GraphHttpClientResilienceExtensions.cs` (new), `DependencyInjection.cs` | standard handler: retry 429/5xx/HttpRequestException, exponential backoff + jitter (3 retries, 1 s base), circuit breaker 30%/10 throughput/30 s, 10 s attempt / 30 s total timeouts; overridable via second overload |
+| Idempotency verified/documented | done | `docs/adr/ADR-0007-graph-resilience.md` | GET idempotent; PATCH/DELETE identity-targeted + PATCH `If-Match` (412 not retried); POST create duplicate-after-ambiguous-timeout risk accepted and documented |
+| Resilience unit tests | done | `tests/JamLabs.SharePoint.Lists.Tests/GraphResilienceTests.cs` (new, 6 tests) | 5xx retry-then-succeed, 429 Retry-After honoured, socket-fault retry, 4xx not retried, max-attempts bound, DI registration smoke |
+| ADR-0007 + GLOSSARY + README | done | `docs/adr/ADR-0007-graph-resilience.md` (new), `GLOSSARY.md`, `README.md` | ADR has context/decision/alternatives/consequences/amendment rule; glossary term "Graph resilience policy"; README Architecture table + Operations section |
+
+## Close-out
+
+- `dotnet build -c Release`: 0 warnings, 0 errors.
+- `dotnet test -c Release`: 57/57 passed (51 pre-existing + 6 new).
+- Vulnerable-package audit clean including transitive Polly/OpenTelemetry deps.

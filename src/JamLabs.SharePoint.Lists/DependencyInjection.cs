@@ -84,7 +84,7 @@ public static class DependencyInjection
         services.AddSingleton<IGraphAccessTokenProviderFactory, GraphAccessTokenProviderFactory>();
         services.AddSingleton<IGraphListClientFactory, GraphListClientFactory>();
         services.AddSingleton<ISharePointListRepositoryFactory, SharePointListRepositoryFactory>();
-        services.AddHttpClient("JamLabs.SharePoint.Lists.Graph");
+        services.AddStandardGraphResilienceHandler();
         services.AddTransient(typeof(SharePointListRepository<>));
 
         return services;
