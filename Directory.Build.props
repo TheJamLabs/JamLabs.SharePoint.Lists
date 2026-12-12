@@ -10,6 +10,16 @@
     <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/TheJamLabs/JamLabs.SharePoint.Lists</PackageProjectUrl>
     <PackageTags>sharepoint;sharepoint-online;graph;lists;sync</PackageTags>
+    <!-- Package version comes from the release tag (v*); the tag is the
+         single source of truth for published versions (ADR-0008). Without a
+         tag, local/dev packs fall back to 0.1.0-dev. -->
+    <VersionPrefix Condition="'$(VersionPrefix)' == ''">0.1.0</VersionPrefix>
+    <VersionSuffix Condition="'$(VersionSuffix)' == ''">dev</VersionSuffix>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(GITHUB_REF_NAME)' != '' And $(GITHUB_REF_NAME.StartsWith('v'))">
+    <VersionPrefix>$(GITHUB_REF_NAME.TrimStart('v'))</VersionPrefix>
+    <VersionSuffix></VersionSuffix>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(IsTestProject)' == 'true'">

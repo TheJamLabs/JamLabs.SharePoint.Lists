@@ -259,6 +259,14 @@ blocked unless explicitly approved — recorded in
   `.github/workflows/assurance-daily.yml` runs scanners daily (04:04 UTC),
   writes a dated record under `.agents/car/`, verifies it independently and
   commits it back. Findings never fail the job; an inadmissible CAR does.
+- **Publishing** ([ADR-0008](docs/adr/ADR-0008-nuget-publishing-pipeline.md)):
+  `.github/workflows/publish.yml` is prepared but **not activated** — it is
+  inert until a maintainer sets the repository variable
+  `NUGET_PUBLISH_ENABLED=true`, creates the `nuget-publish` environment, and
+  registers NuGet trusted publishing (OIDC) on nuget.org. Once enabled,
+  pushing a `v*` tag publishes the package (the tag is the version source;
+  untagged packs are `0.1.0-dev`). The activation checklist lives in the
+  ADR.
 
 ## Contributing
 
@@ -268,6 +276,9 @@ blocked unless explicitly approved — recorded in
   the ADR in [`docs/adr/`](docs/adr/) first (or add a superseding ADR) —
   never silently deviate from a recorded decision.
 - Keep both CI pipelines in sync (see [Operations](#operations-ci-and-assurance)).
+- Releases are tag-driven (`v*`); the NuGet publish workflow is gated and
+  inert until activated — see [ADR-0008](docs/adr/ADR-0008-nuget-publishing-pipeline.md)
+  before changing anything about publishing.
 
 ## License
 

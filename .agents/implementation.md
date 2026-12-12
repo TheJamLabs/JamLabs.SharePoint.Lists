@@ -73,3 +73,34 @@ Baseline verified before changes: `dotnet build -c Release` 0 errors;
 - `dotnet build -c Release`: 0 warnings, 0 errors.
 - `dotnet test -c Release`: 57/57 passed (51 pre-existing + 6 new).
 - Vulnerable-package audit clean including transitive Polly/OpenTelemetry deps.
+
+---
+
+# Implementation — NuGet publishing preparation (prepared, NOT activated)
+
+Run: user directive "yes but prep, don't activate until I say". Branch:
+`nuget-publish-prep` off `main` at c22765e. Baseline verified before
+changes: `dotnet build -c Release` 0 errors; `dotnet test -c Release` 57/57.
+
+## Work-list status
+
+| Item | Status | Files touched | Validation |
+|------|--------|---------------|------------|
+| Inert publish workflow (tag `v*` + gated dispatch) | done | `.github/workflows/publish.yml` (new) | YAML parses; job gated on `vars.NUGET_PUBLISH_ENABLED == 'true'`, `nuget-publish` environment, dispatch input must equal `publish`; OIDC trusted publishing via `NuGet/login@v1`; re-runs test + vulnerable audit + secret sanity grep before pack |
+| Tag-derived package versioning | done | `Directory.Build.props` | `GITHUB_REF_NAME=v1.2.3` → packs `1.2.3`; untagged → `0.1.0-dev` (both verified locally with `dotnet pack`) |
+| ADR-0008 | done | `docs/adr/ADR-0008-nuget-publishing-pipeline.md` (new) | context/decision/alternatives/consequences/amendment rule; activation checklist included |
+| README note | done | `README.md` | Operations "Publishing" bullet + Contributing release note |
+| Activation-tracking issue | done | GitHub issue (linked in PR) | lists exact activation steps; label `enhancement` |
+
+## Hard constraints honoured
+
+- No secrets/variables created, no NuGet.org configuration, no package
+  pushed, no trusted publishing registered, no publish triggered. The
+  workflow is inert until a human runs the ADR-0008 activation checklist.
+
+## Close-out
+
+- `dotnet build -c Release`: 0 errors. `dotnet test -c Release`: 57/57.
+- Secret sanity grep run locally against `src tests .github
+  Directory.Build.props`: no matches (step would pass).
+- PR opened against `main` referencing the activation issue.

@@ -1,0 +1,114 @@
+# NuGet publishing pipeline — PREPARED, NOT ACTIVATED (ADR-0008).
+#
+# This workflow is INERT by default: every trigger is gated on the repository
+# variable NUGET_PUBLISH_ENABLED being exactly 'true'. Merging this file
+# publishes nothing. Activation steps are recorded in ADR-0008 and in the
+# activation-tracking issue linked from the PR that introduced this file.
+#
+# Triggers:
+#   - push of a v* tag (e.g. v1.0.0) — the package version is derived from
+#     the tag (Directory.Build.props strips the leading "v"), so the tag is
+#     the single source of truth for the published version.
+#   - workflow_dispatch with an explicit `publish` input that defaults to
+#     'dry-run'; a manual run without typing "publish" exits before pushing.
+#
+# Auth default: NuGet trusted publishing (OIDC) via NuGet/login — no long-lived
+# API key secret is stored in this repository. The API-key alternative
+# (repository secret NUGET_API_KEY) is documented in ADR-0008 as an opt-in
+# switch, not wired here.
+
+name: publish
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Type "publish" to actually push the package (anything else is a dry run)'
+        required: true
+        default: 'dry-run'
+
+permissions:
+  contents: read
+  id-token: write   # trusted publishing (OIDC) — see NuGet/login step below
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # GATE 1 — repository variable. If NUGET_PUBLISH_ENABLED is not exactly
+    # 'true', the job is skipped entirely: no build, no pack, no push.
+    if: vars.NUGET_PUBLISH_ENABLED == 'true'
+    # GATE 2 — protected environment. Until a maintainer creates the
+    # `nuget-publish` environment in repository settings, runs of this job
+    # pause there and wait for manual approval; nothing is pushed.
+    environment: nuget-publish
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # GATE 3 — manual runs must explicitly confirm. Tag pushes carry no
+      # input and proceed; dispatch runs only continue when the input is
+      # exactly "publish".
+      - name: Enforce manual-dispatch confirmation
+        if: github.event_name == 'workflow_dispatch' && inputs.publish != 'publish'
+        run: |
+          echo "::error::Dry run — the 'publish' input was not set to 'publish'; refusing to push."
+          exit 1
+
+      - name: Restore
+        run: dotnet restore JamLabs.SharePoint.Lists.sln
+
+      - name: Build
+        run: dotnet build JamLabs.SharePoint.Lists.sln --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test JamLabs.SharePoint.Lists.sln --configuration Release --no-build
+
+      - name: Vulnerable package audit
+        run: >
+          dotnet list package --vulnerable --include-transitive
+          --project src/JamLabs.SharePoint.Lists/JamLabs.SharePoint.Lists.csproj
+
+      # Secret sanity check: fail loudly if a credential-looking string ever
+      # lands in tracked source (mirrors the CAR gitleaks policy, scoped to
+      # this pipeline's inputs).
+      - name: Secret sanity check
+        run: |
+          if grep -rInE '(api[_-]?key|token|secret|password)[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_\-]{20,}' \
+              --include='*.cs' --include='*.props' --include='*.csproj' --include='*.yml' \
+              src tests .github Directory.Build.props; then
+            echo "::error::Possible credential literal found in tracked source; refusing to publish."
+            exit 1
+          fi
+
+      - name: Pack runtime package
+        run: dotnet pack src/JamLabs.SharePoint.Lists/JamLabs.SharePoint.Lists.csproj --configuration Release --no-build --output "${{ runner.temp }}/packages"
+
+      # GATE 4 — trusted publishing (OIDC). NuGet/login exchanges this job's
+      # GitHub OIDC token for a short-lived NuGet API key, scoped by the
+      # owner/repository/workflow configuration registered on nuget.org during
+      # activation (ADR-0008). Without that registration the login step fails
+      # and nothing is pushed.
+      - name: NuGet trusted publishing (OIDC login)
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USERNAME || 'TheJamLabs' }}
+
+      - name: Push to nuget.org
+        run: >
+          dotnet nuget push "${{ runner.temp }}/packages/*.nupkg"
+          --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+          --source https://api.nuget.org/v3/index.json
+          --skip-duplicate
