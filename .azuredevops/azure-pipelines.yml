@@ -1,6 +1,10 @@
 # KEEP IN SYNC with .github/workflows/ci.yml — the two pipelines must run the
 # same steps (restore, build Release, test, vulnerable-package audit, pack).
 # If you change one, change the other in the same PR (ADR-0006).
+# Runner parity note: the GitHub side runs on the self-hosted macOS ARM64
+# runner (labels self-hosted, macOS, ARM64). Azure DevOps uses its own agent
+# pools, not GitHub runner labels, so parity here means pointing this pool at
+# the same Mac via a self-hosted ADO agent (see pool comment below).
 
 trigger:
 - main
@@ -8,8 +12,16 @@ trigger:
 pr:
 - main
 
-pool:
-  vmImage: ubuntu-latest
+# Pool: self-hosted macOS ARM64 agent (parity with the GitHub runner on the
+# same Mac). The pool name below is a placeholder — the user must register a
+# self-hosted Azure DevOps agent on the Mac and set the pool name/labels to
+# match what it registers (Organization settings → Agent pools; a default
+# pool works too). Until an agent exists, runs of this pipeline will stay
+# queued — expected, not a failure. To fall back to Microsoft-hosted
+# Linux for ADO-only runs, replace this pool block with:
+#   pool:
+#     vmImage: ubuntu-latest
+pool: Default         # set to the pool the Mac agent joins (Organization settings → Agent pools)
 
 variables:
   buildConfiguration: Release

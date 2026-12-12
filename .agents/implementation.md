@@ -121,3 +121,22 @@ Notes:
 - The publish workflow remains inert (ADR-0008 gates unchanged); the
   runner switch does not activate publishing.
 - YAML re-validated after the change.
+
+---
+
+# Implementation — Azure DevOps runner parity (folded into PR #39)
+
+Change: `.azuredevops/azure-pipelines.yml` pool moved from
+`vmImage: ubuntu-latest` to `pool: Default` with a comment block
+documenting the self-hosted macOS ARM64 parity plan. ADO uses agent
+pools, not GitHub runner labels, so parity = a self-hosted ADO agent on
+the same Mac; the pool name is a placeholder the user sets to whatever
+pool their agent registers (Default works).
+
+Notes:
+- Keep-in-sync header extended with the runner parity note (ADR-0006);
+  steps themselves unchanged — the two pipelines still run identical steps.
+- No ADO agent exists yet; until one registers, ADO runs stay queued —
+  expected, not a failure. Fallback to Microsoft-hosted Linux documented
+  in the file comment.
+- No secrets created; nothing activated.
