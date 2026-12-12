@@ -104,3 +104,20 @@ changes: `dotnet build -c Release` 0 errors; `dotnet test -c Release` 57/57.
 - Secret sanity grep run locally against `src tests .github
   Directory.Build.props`: no matches (step would pass).
 - PR opened against `main` referencing the activation issue.
+
+---
+
+# Implementation — self-hosted runner switch (folded into PR #39)
+
+Change: all GitHub Actions jobs moved from `ubuntu-latest` to
+`runs-on: [self-hosted, macOS, ARM64]` in `.github/workflows/ci.yml`,
+`.github/workflows/assurance-daily.yml`, and `.github/workflows/publish.yml`
+(user is registering a self-hosted runner on their Mac; labels self-hosted,
+macOS, ARM64).
+
+Notes:
+- No runner is registered yet at the time of this change; until it is
+  online, CI jobs on PRs will stay queued — expected, not a failure.
+- The publish workflow remains inert (ADR-0008 gates unchanged); the
+  runner switch does not activate publishing.
+- YAML re-validated after the change.
