@@ -1,0 +1,98 @@
+# CAR daily assurance pipeline — GitHub Actions
+#
+# One daily run per project repository. Installs the scanners on this
+# runner, executes them via scripts/car-scan.py (or openhands/car/car-scan.py
+# vendored into this repo), writes the Continuous Assurance Record under
+# .agents/car/, verifies it with openhands/car/verifier.py, and commits the
+# record back so humans and the openhands `assurance` stage can read it.
+#
+# Install into a project:
+#   copy from the openhands repo: openhands/car/templates/github-actions-daily.yml
+#   -> .github/workflows/assurance-daily.yml
+#   + openhands/car/car-scan.py and openhands/car/verifier.py and
+#     openhands/car/car.schema.v0.1.json vendored under scripts/car/ (see
+#     openhands/car/README.md §Install).
+#
+# Schedule: daily at 04:xx UTC. Adjust the cron to the project's timezone
+# preference. Findings never fail this job — an inadmissible CAR does
+# (missing evidence, stale record, unaccountable acceptance), so a broken
+# assurance pipeline is visible within 24h.
+
+name: assurance-daily
+
+on:
+  schedule:
+    - cron: '4 4 * * *'   # daily 04:04 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # commit the CAR record back to .agents/car/
+  id-token: write
+
+concurrency:
+  group: assurance-daily
+  cancel-in-progress: false
+
+jobs:
+  assurance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # gitleaks needs history for full-history scans
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # ---- install scanners (runner-local, per the CAR policy) ----
+      # pin versions for reproducibility; bump deliberately
+      - name: Install pip-audit
+        run: pip install pip-audit==2.9.0
+
+      - name: Install trivy
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+            | sh -s -- -b /usr/local/bin v0.61.1
+
+      - name: Install gitleaks
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tgz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz
+          tar -xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
+
+      - name: Scan and write CAR
+        run: |
+          python scripts/car/car-scan.py --repo "$GITHUB_WORKSPACE" \
+            --out "$GITHUB_WORKSPACE/.agents/car/$(date -u +%F).car.json"
+        env:
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+
+      - name: Verify CAR (independent)
+        # Admissible == evidence complete, current, accountable — NOT "secure".
+        # Fails loudly so a broken assurance pipeline is seen within 24h.
+        run: |
+          python scripts/car/verifier.py \
+            --car "$GITHUB_WORKSPACE/.agents/car/$(date -u +%F).car.json" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --json
+
+      - name: Commit CAR record back
+        run: |
+          git config user.name "assurance-bot"
+          git config user.email "assurance-bot@users.noreply.github.com"
+          git add .agents/car
+          if git diff --cached --quiet; then
+            echo "no CAR changes to commit"
+          else
+            git commit -m "assurance: daily CAR $(date -u +%F)"
+            git push
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: car-${{ github.run_id }}
+          path: .agents/car
+          retention-days: 30
