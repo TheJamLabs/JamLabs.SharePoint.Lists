@@ -1,0 +1,434 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thecovenant.project/car/schema/v0.1",
+  "title": "Continuous Assurance Record",
+  "description": "Machine-readable Continuous Assurance Record (CAR) v0.1. A CAR records what security evidence exists for a software system, how it was produced, what findings it contains, how they are being remediated, and whether the evidence is complete and current. A CAR NEVER declares software secure: complete, current evidence can coexist with critical open findings. Evidence is referenced, never embedded: every evidence reference carries a URI and a SHA-256 hash so records stay manageable and independently verifiable.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "record_id",
+    "system",
+    "composition",
+    "assessments",
+    "findings",
+    "remediation",
+    "integrity",
+    "assurance"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "0.1"
+    },
+    "record_id": {
+      "type": "string",
+      "description": "Stable identifier for this record, e.g. <project>@<iso-date>."
+    },
+    "system": {
+      "type": "object",
+      "description": "Software identity: what is being assured. Version, repository, commit and deployment.",
+      "additionalProperties": false,
+      "required": ["name", "version", "repository", "commit", "deployment"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string", "description": "Release/tag version; 'unversioned' when none." },
+        "repository": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["url", "type"],
+          "properties": {
+            "url": { "type": "string", "format": "uri-reference" },
+            "type": { "enum": ["github", "gitlab", "azure-devops", "forgejo", "local", "other"] }
+          }
+        },
+        "commit": { "type": "string", "description": "Full commit hash or abbreviated SHA the record was generated against." },
+        "deployment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["environment", "target"],
+          "properties": {
+            "environment": { "enum": ["production", "staging", "development", "test", "local", "unknown"] },
+            "target": { "type": "string", "description": "Where it runs (host, cluster, container image ref...)." }
+          }
+        }
+      }
+    },
+    "composition": {
+      "type": "object",
+      "description": "Software Bill of Materials and dependency coverage.",
+      "additionalProperties": false,
+      "required": ["sbom", "coverage"],
+      "properties": {
+        "sbom": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["format", "refs"],
+          "properties": {
+            "format": { "enum": ["cyclonedx", "spdx", "none", "unknown"] },
+            "refs": {
+              "type": "array",
+              "description": "Evidence references to SBOM files. Referenced, not embedded.",
+              "items": { "$ref": "#/$defs/evidence_ref" }
+            }
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["declared_dependencies", "scanned_dependencies", "unscanned_manifests"],
+          "properties": {
+            "declared_dependencies": { "type": "integer", "minimum": 0 },
+            "scanned_dependencies": { "type": "integer", "minimum": 0 },
+            "unscanned_manifests": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Manifest files present but not covered by any executed assessment."
+            },
+            "container_images": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Container images declared by compose files; drives whether container_image_scan is mandatory."
+            },
+            "has_dockerfile": {
+              "type": "boolean",
+              "description": "Whether the repo contains a Dockerfile; drives whether container_image_scan is mandatory."
+            }
+          }
+        }
+      }
+    },
+    "assessments": {
+      "type": "array",
+      "description": "Security scans/examinations run against the system: tools, results, exclusions and execution status.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "exam_id",
+          "category",
+          "title",
+          "tool",
+          "tool_version",
+          "execution_status",
+          "started_at",
+          "completed_at",
+          "result",
+          "exclusions",
+          "evidence"
+        ],
+        "properties": {
+          "exam_id": { "type": "string", "description": "Stable id; findings reference it via assessment_ref." },
+          "category": {
+            "enum": [
+              "dependency_scan",
+              "container_image_scan",
+              "secret_scan",
+              "repository_hygiene",
+              "ci_configuration",
+              "license_compliance",
+              "runtime_configuration",
+              "custom"
+            ]
+          },
+          "title": { "type": "string" },
+          "tool": { "type": "string" },
+          "tool_version": { "type": "string" },
+          "execution_status": {
+            "description": "Failed assessments are explicitly represented: a CAR must never silently omit or blur an examination that did not run.",
+            "enum": ["completed", "partial", "failed", "not_performed", "not_applicable"]
+          },
+          "status_detail": {
+            "type": "string",
+            "description": "Required when execution_status is not 'completed': why (tool missing, network, config...)."
+          },
+          "started_at": { "type": "string", "format": "date-time" },
+          "completed_at": { "type": "string", "format": "date-time" },
+          "result": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["summary", "counts"],
+            "properties": {
+              "summary": { "type": "string" },
+              "counts": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["critical", "high", "medium", "low", "unknown", "total"],
+                "properties": {
+                  "critical": { "type": "integer", "minimum": 0 },
+                  "high": { "type": "integer", "minimum": 0 },
+                  "medium": { "type": "integer", "minimum": 0 },
+                  "low": { "type": "integer", "minimum": 0 },
+                  "unknown": { "type": "integer", "minimum": 0 },
+                  "total": { "type": "integer", "minimum": 0 }
+                }
+              }
+            }
+          },
+          "exclusions": {
+            "type": "array",
+            "description": "Paths, images or rules excluded, with the reason each exclusion is safe.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["target", "reason"],
+              "properties": {
+                "target": { "type": "string" },
+                "reason": { "type": "string" }
+              }
+            }
+          },
+          "evidence": {
+            "type": "array",
+            "description": "Raw scan output / report references.",
+            "items": { "$ref": "#/$defs/evidence_ref" }
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "description": "Vulnerabilities and exposures discovered. Each finding carries severity, affected component and supporting evidence, and MUST reference the assessment that found it.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "finding_id",
+          "assessment_ref",
+          "vulnerability",
+          "severity",
+          "affected_component",
+          "evidence",
+          "discovered_at",
+          "status"
+        ],
+        "properties": {
+          "finding_id": { "type": "string" },
+          "assessment_ref": { "type": "string", "description": "exam_id of the assessment that produced this finding." },
+          "vulnerability": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "title"],
+            "properties": {
+              "id": { "type": "string", "description": "CVE / GHSA / OSV / advisory identifier." },
+              "title": { "type": "string" }
+            }
+          },
+          "severity": { "enum": ["critical", "high", "medium", "low", "unknown"] },
+          "affected_component": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "name", "version"],
+            "properties": {
+              "type": { "enum": ["pypi", "npm", "cargo", "gem", "go", "container_image", "source_file", "secret", "other"] },
+              "name": { "type": "string" },
+              "version": { "type": "string" }
+            }
+          },
+          "evidence": {
+            "type": "array",
+            "description": "Supporting evidence references (report lines, normalized output).",
+            "items": { "$ref": "#/$defs/evidence_ref" }
+          },
+          "discovered_at": { "type": "string", "format": "date-time" },
+          "status": {
+            "enum": ["open", "fixed", "risk_accepted", "deferred"]
+          },
+          "status_updated_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "remediation": {
+      "type": "array",
+      "description": "Remediation per finding: fixes, risk acceptance, accountability and verification. A finding cannot be marked fixed without verification evidence; an accepted risk requires a decision authority and an expiry date.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "finding_id",
+          "resolution",
+          "decision_authority",
+          "recorded_at",
+          "evidence"
+        ],
+        "properties": {
+          "finding_id": { "type": "string", "description": "Must match a finding in findings[].id." },
+          "resolution": { "enum": ["fixed", "risk_accepted", "deferred"] },
+          "resolution_detail": { "type": "string" },
+          "fixed_commit": { "type": "string", "description": "Commit/tag/ref that fixed or will fix the finding." },
+          "decision_authority": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "role", "decided_at"],
+            "properties": {
+              "name": { "type": "string", "description": "Identifiable decision authority (person or human role). Never a bot or the scanner itself." },
+              "role": { "type": "string" },
+              "decided_at": { "type": "string", "format": "date-time" }
+            }
+          },
+          "expiry_date": {
+            "type": "string",
+            "format": "date",
+            "description": "REQUIRED when resolution is 'risk_accepted': when the acceptance lapses and the finding must be revisited."
+          },
+          "recorded_at": { "type": "string", "format": "date-time" },
+          "verification": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["verified", "method", "performed_at", "evidence"],
+            "properties": {
+              "verified": { "type": "boolean" },
+              "independent": {
+                "type": "boolean",
+                "description": "Verification performed by a different actor than the fixer (or a distinct CI job/evidence source)."
+              },
+              "method": { "type": "string" },
+              "verified_by": { "type": "string" },
+              "performed_at": { "type": "string", "format": "date-time" },
+              "evidence": {
+                "type": "array",
+                "description": "Verification evidence — REQUIRED when resolution is 'fixed'.",
+                "items": { "$ref": "#/$defs/evidence_ref" }
+              }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "resolution": { "const": "risk_accepted" } } },
+            "then": { "required": ["expiry_date"] }
+          },
+          {
+            "if": { "properties": { "resolution": { "const": "fixed" } } },
+            "then": {
+              "required": ["verification"],
+              "properties": {
+                "verification": {
+                  "allOf": [
+                    { "required": ["verified", "evidence"] },
+                    {
+                      "if": { "properties": { "verified": { "const": true } } },
+                      "then": { "properties": { "evidence": { "minItems": 1 } } }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "description": "Cryptographic signatures and evidence provenance",
+      "additionalProperties": false,
+      "required": ["provenance", "signatures"],
+      "properties": {
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["created_at", "generator", "generator_version", "source"],
+          "properties": {
+            "created_at": { "type": "string", "format": "date-time" },
+            "generator": { "type": "string", "description": "Tool/workflow that produced the record, e.g. 'assurance-daily-pipeline' or 'assurance-stage'." },
+            "generator_version": { "type": "string" },
+            "source": { "type": "string", "description": "e.g. GitHub Actions run URL, Azure DevOps build URL, local invocation." }
+          }
+        },
+        "signatures": {
+          "type": "array",
+          "description": "Optional detached signatures over the canonical record (sha256 of the record body).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["algorithm", "signer", "signed_at", "value"],
+            "properties": {
+              "algorithm": { "type": "string" },
+              "signer": { "type": "string", "description": "Key id / signer identity." },
+              "signed_at": { "type": "string", "format": "date-time" },
+              "value": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "assurance": {
+      "type": "object",
+      "description": "Evidence completeness, currency, gaps and material changes. ASSURANCE IS SEPARATE FROM SECURITY: this section can be fully green while findings report critical vulnerabilities — it only speaks about the EVIDENCE.",
+      "additionalProperties": false,
+      "required": ["statement", "completeness", "currency", "gaps", "material_changes"],
+      "properties": {
+        "statement": {
+          "type": "string",
+          "description": "One-sentence human statement: what the evidence does and does not establish. Must never claim the software is secure."
+        },
+        "completeness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["required_categories", "covered_categories", "status"],
+          "properties": {
+            "required_categories": {
+              "type": "array",
+              "description": "Mandatory examination categories for this system per the assurance policy.",
+              "items": { "type": "string" }
+            },
+            "covered_categories": {
+              "type": "array",
+              "description": "Categories with an assessment that ran (completed/partial) or is legitimately not_applicable with reason.",
+              "items": { "type": "string" }
+            },
+            "status": { "enum": ["complete", "partial", "incomplete"] }
+          }
+        },
+        "currency": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["as_of", "freshness_window", "stale_categories"],
+          "properties": {
+            "as_of": { "type": "string", "format": "date-time", "description": "Generation time of the newest assessment evidence." },
+            "freshness_window": { "type": "string", "description": "From the policy, e.g. '24h'." },
+            "stale_categories": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "gaps": {
+          "type": "array",
+          "description": "Every untapped or degraded examination, with why.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["category", "reason"],
+            "properties": {
+              "category": { "type": "string" },
+              "reason": { "type": "string" }
+            }
+          }
+        },
+        "material_changes": {
+          "type": "array",
+          "description": "Notable changes vs the previous record (new findings, severity changes, newly covered categories, pipeline config changes).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "description"],
+            "properties": {
+              "type": { "enum": ["new_findings", "severity_change", "finding_resolved", "coverage_change", "system_change", "policy_change", "other"] },
+              "description": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "evidence_ref": {
+      "type": "object",
+      "description": "Evidence is referenced, not embedded: a URI plus the SHA-256 of the referenced content so records stay manageable and independently verifiable.",
+      "additionalProperties": false,
+      "required": ["uri", "sha256"],
+      "properties": {
+        "uri": { "type": "string", "description": "file:// path or https:// URL; relative URIs resolve against the repository root." },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "description": { "type": "string" }
+      }
+    }
+  }
+}

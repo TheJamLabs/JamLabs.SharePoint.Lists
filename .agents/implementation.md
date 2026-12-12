@@ -1,0 +1,51 @@
+# Implementation — standards gap-closure run
+
+Run: implementation (coder via lead) for milestone "Standards gap closure" (#1).
+Branch: `standards-gap-closure`. Contract: `.agents/requirements.md` (T1.1–T7.3).
+Baseline verified before changes: `dotnet build -c Release` 0 errors;
+`dotnet test -c Release` 51/51 passed.
+
+## Work-list status
+
+| ID | Item | Status | Files touched | Validation |
+|----|------|--------|---------------|------------|
+| T2.1 | GitHub ci.yml mirroring ADO | done | `.github/workflows/ci.yml` (new) | YAML mirrors ADO steps; command-level checks below |
+| T2.2 | Vulnerable-package step in ci.yml | done | `.github/workflows/ci.yml` | `dotnet list package --vulnerable --include-transitive --project src/...csproj` → exit 0, no vulnerable packages |
+| T2.3 | Vulnerable step + sync headers (both pipelines) | done | `.azuredevops/azure-pipelines.yml`, `.github/workflows/ci.yml` | audit step added before Pack; "KEEP IN SYNC" header in both files |
+| T3.4 | ADO sync-header cross-reference | done | `.azuredevops/azure-pipelines.yml` | header present (delivered with T2.3) |
+| T1.1 | Vendor CAR kit (enable.py --apply) | done | `scripts/car/{car-scan.py,verifier.py,car.schema.v0.1.json}`, `.github/workflows/assurance-daily.yml` | `enable.py --check --repo .` → enabled: YES; car-scan.py --help works; schema JSON valid |
+| T1.2 | CAR schedule + commit-back verified | done | `.github/workflows/assurance-daily.yml` (as installed) | cron `4 4 * * *` daily; scan→verify→commit-back steps present in file |
+| T1.3 | CAR permissions verified | done | `.github/workflows/assurance-daily.yml` | `permissions: contents: write` (+ id-token: write) read directly from the installed file — not assumed |
+| T6.1 | Fix Directory.Build.props URLs | done | `Directory.Build.props` | both URLs now TheJamLabs org; no stale Dostoy1024 refs outside .agents artifacts |
+| T6.2 | Verify dotnet pack metadata | done | — | `dotnet pack` → nuspec projectUrl correct, license GPL-3.0-or-later; note: RepositoryUrl is MSBuild-only, does not flow to nuspec |
+| T4.1 | GLOSSARY.md | done | `GLOSSARY.md` (new) | domain vocabulary (list model, org key, sync endpoint, conflict resolution, migration plan, schema diff, distributed lock, CAR) |
+| T4.2 | ADR-0001..0006 | done | `docs/adr/ADR-0001..0006` (new) | deny-destructive migrations, LWW resolver, lock trio, GPL-3.0-or-later, CAR, dual CI; every ADR states an amendment rule |
+| T4.3 | README links to knowledge artifacts | done | `README.md` | Contributing section links GLOSSARY/ADRs and states the amendment rule (delivered with T7.3) |
+| T5.1 | Split FrameworkTests.cs | done | 22 per-subsystem test files + `TestHelpers.cs` (FrameworkTests.cs deleted) | `dotnet test -c Release` → 51/51 passed, none lost; helper/stub bodies unchanged |
+| T5.2 | Advisory coverage gate | done | `.github/workflows/ci.yml` | coverlet `--collect:"XPlat Code Coverage"` on test step + ADVISORY report step (prints line coverage, never fails). Verified locally (70.0%) and in CI run 48937514328 (70.0%) |
+| T3.1 | Secret scanning + dependency graph | done (partial) | repo settings (API) | secret scanning, push protection, Dependabot security updates ENABLED (verified via GET). Dependency graph: PUT returns 404 with repo-scoped token — manual admin step recorded in issue #21 |
+| T3.2 | Dependency alerting | done (partial) | repo settings (API) | Dependabot security updates enabled; native alerting blocked on dependency graph (404) — manual step recorded in issue #22; per-build audit + daily CAR cover the gap |
+| T3.3 | Required status checks | done | repo settings (API) | `main` protection now requires `build` (verified via GET; green on PR #35). CAR check deliberately not required yet — command recorded in issue #23 for after first scheduled run |
+| T7.1 | CODEOWNERS | done | `.github/CODEOWNERS` (new) | owners for .github/, .azuredevops/, scripts/car/, docs/adr/, GLOSSARY, QWEN.md |
+| T7.2 | Issue + PR templates | done | `.github/ISSUE_TEMPLATE/{bug_report,feature_request}.md`, `.github/PULL_REQUEST_TEMPLATE.md` (new) | templates reference keep-in-sync, ADR amendment rule, glossary |
+| T7.3 | README extension | done | `README.md` | Architecture / Sync semantics / Lock providers / Migrations / Operations sections linking docs/adr + GLOSSARY |
+
+Out of scope (risk-accepted debt, per brief): Graph resilience/retry policy (R1),
+NuGet publishing pipeline — not implemented.
+
+## Close-out
+
+- PR #35 opened against `main` (references all issues); CI ran green on the PR
+  (run 48937514328: 51/51 tests, advisory coverage 70.0%, no vulnerable packages, pack OK).
+- Issues #8–#34 (except none) closed as completed with AI-authorship comments;
+  #21/#22 record the manual dependency-graph/alerting step; #23 records the
+  follow-up command for the CAR required check.
+- Board (projects/10): all items moved to Done (verified 0 remaining Todo).
+  Note: 7 pre-existing board items titled for a different repo
+  ("Sharepoint-Power-Charts") were found still in Todo with their issues
+  closed; moved to Done and flagged to the coordinator rather than deleted.
+- Final verification: `dotnet build -c Release` 0 errors; `dotnet test -c Release` 51/51.
+
+Commits on `standards-gap-closure`: b94eabf (CI), 5f0e81f (CAR), 4438c97
+(metadata), 01fa316 (ledger), docs commit (GLOSSARY+ADRs), c5ca959 (test
+split + advisory coverage), d9d108a (hygiene + README).

@@ -182,6 +182,86 @@ dotnet build JamLabs.SharePoint.Lists.sln
 dotnet test JamLabs.SharePoint.Lists.sln
 ```
 
+## Architecture
+
+The framework is a .NET 10 class library in two projects:
+`JamLabs.SharePoint.Lists.Abstractions` (contracts — the stability boundary)
+and `JamLabs.SharePoint.Lists` (implementation). Data flow: consumer POCO →
+attribute metadata → entity mapper → Graph item document → `HttpClient` →
+Microsoft Graph. Everything is registered via
+`AddJamLabsSharePointLists` (single-org overload or multi-org builder with
+org-key resolution); all registrations are singletons, which is acceptable
+for this stateless library.
+
+Key subsystems and their folders in `src/JamLabs.SharePoint.Lists/`:
+
+| Subsystem | Folder | Role |
+|---|---|---|
+| Graph client | `Graph/` | `GraphSharePointListClient` over Graph v1.0 (CRUD, ETag, `@odata.nextLink` pagination); token providers (secret, certificate, managed identity) |
+| Repositories | `Repositories/` | generic `SharePointListRepository<T>` + factory, typed list bindings by `(org key, model)` |
+| Mapping / metadata | `Mapping/`, `Metadata/` | attribute-driven POCO ↔ item-document mapping |
+| Sync | `Sync/` | bidirectional diff engine + conflict resolution |
+| Provisioning / migrations | `Provisioning/`, `Migrations/` | schema diff, orchestrator, migration executor + history stores |
+| Coordination | `Coordination/` | distributed lock providers |
+| Diagnostics / monitoring / status | `Diagnostics/`, `Monitoring/`, `Status/` | error classification, expiry monitoring, operational status |
+| Validation / permissions | `Validation/`, `Permissions/` | Entra + options validators, permission validation/apply |
+
+Non-trivial design decisions are recorded as one-page ADRs in
+[`docs/adr/`](docs/adr/); domain vocabulary is defined in
+[`GLOSSARY.md`](GLOSSARY.md).
+
+## Sync semantics
+
+`SharePointSyncEngine` diffs two `ISyncEndpoint<T>` sets (see [Sync
+orchestration](#sync-orchestration) above) into add/update/delete/conflict
+buckets. When both sides changed the same item, the default resolver is
+last-writer-wins by modified timestamp — recorded in
+[ADR-0002](docs/adr/ADR-0002-last-writer-wins-conflict-resolver.md); supply
+your own `IConflictResolver` via DI for merge or manual-review semantics.
+Delete propagation is opt-in through `SyncOptions<T>`.
+
+## Lock providers
+
+Schema provisioning and migrations are coordinated with
+`IDistributedLockProvider` so concurrent instances do not race. Three
+providers ship — File (single host), Graph (SharePoint-list-backed lease,
+multi-host) and NoOp (explicit opt-out) — recorded in
+[ADR-0003](docs/adr/ADR-0003-lock-provider-trio.md). Default is
+`FileDistributedLockProvider`; switch with `UseGraphDistributedLockProvider()`.
+
+## Migrations
+
+Migration plans are registered versioned step chains
+(`MigrationPlanRegistry`/`MigrationPlanResolver`) executed by
+`MigrationExecutor`, with history in file or Graph stores. The default
+approval policy is deny-destructive: destructive schema-diff entries are
+blocked unless explicitly approved — recorded in
+[ADR-0001](docs/adr/ADR-0001-deny-destructive-migration-policy.md).
+
+## Operations (CI and assurance)
+
+- **Dual CI** ([ADR-0006](docs/adr/ADR-0006-dual-ci.md)): Azure DevOps
+  (`.azuredevops/azure-pipelines.yml`) and GitHub Actions
+  (`.github/workflows/ci.yml`) run identical steps — restore, build Release,
+  test, vulnerable-package audit, pack. The two files carry keep-in-sync
+  headers; change both in the same PR.
+- **Coverage** is collected with coverlet and reported as an ADVISORY number
+  in CI — there is no hard coverage gate by default.
+- **Continuous Assurance Record (CAR)**
+  ([ADR-0005](docs/adr/ADR-0005-car-daily-assurance.md)):
+  `.github/workflows/assurance-daily.yml` runs scanners daily (04:04 UTC),
+  writes a dated record under `.agents/car/`, verifies it independently and
+  commits it back. Findings never fail the job; an inadmissible CAR does.
+
+## Contributing
+
+- Follow [`QWEN.md`](QWEN.md) (the repository pipeline contract) and use the
+  terms in [`GLOSSARY.md`](GLOSSARY.md) in names and prose.
+- **ADR amendment rule:** if your change alters a recorded decision, amend
+  the ADR in [`docs/adr/`](docs/adr/) first (or add a superseding ADR) —
+  never silently deviate from a recorded decision.
+- Keep both CI pipelines in sync (see [Operations](#operations-ci-and-assurance)).
+
 ## License
 
 This project is licensed under the GNU General Public License v3.0 or later

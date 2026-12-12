@@ -1,0 +1,10 @@
+# Default owners for standards/CI/assurance and documentation surfaces.
+# Adjust owners as the team changes; this file defines review routing only.
+# See docs/adr/ADR-0006-dual-ci.md for the CI ownership rationale.
+
+/.github/                 @TheJamLabs
+/.azuredevops/            @TheJamLabs
+/scripts/car/             @TheJamLabs
+/docs/adr/                @TheJamLabs
+/GLOSSARY.md              @TheJamLabs
+/QWEN.md                  @TheJamLabs

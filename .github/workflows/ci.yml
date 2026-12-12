@@ -1,0 +1,57 @@
+# KEEP IN SYNC with .azuredevops/azure-pipelines.yml — the two pipelines must
+# run the same steps (restore, build Release, test, vulnerable-package audit,
+# pack). If you change one, change the other in the same PR (ADR-0006).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup .NET 10 SDK
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: Restore
+      run: dotnet restore JamLabs.SharePoint.Lists.sln
+
+    - name: Build
+      run: dotnet build JamLabs.SharePoint.Lists.sln --configuration Release --no-restore
+
+    - name: Test
+      run: >
+        dotnet test JamLabs.SharePoint.Lists.sln --configuration Release --no-build
+        --collect:"XPlat Code Coverage" --results-directory "${{ runner.temp }}/coverage"
+
+    - name: Coverage report (advisory — no gate)
+      # ADVISORY only: prints line coverage per report; never fails the
+      # build. A hard coverage gate is a separate maintainer decision
+      # (ADR-0006).
+      run: |
+        python3 - "${{ runner.temp }}/coverage" <<'PY'
+        import glob, sys, xml.etree.ElementTree as ET
+        for path in glob.glob(sys.argv[1] + '/**/coverage.cobertura.xml', recursive=True):
+            line_rate = float(ET.parse(path).getroot().attrib['line-rate'])
+            print(f"ADVISORY coverage {path}: {line_rate * 100:.1f}% line coverage")
+        PY
+
+    - name: Vulnerable package audit
+      run: >
+        dotnet list package --vulnerable --include-transitive
+        --project src/JamLabs.SharePoint.Lists/JamLabs.SharePoint.Lists.csproj
+
+    - name: Pack runtime package
+      run: dotnet pack src/JamLabs.SharePoint.Lists/JamLabs.SharePoint.Lists.csproj --configuration Release --no-build --output ${{ runner.temp }}/packages
