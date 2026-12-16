@@ -56,3 +56,78 @@ the gap plan; several factual corrections and one overengineering flag.
 
 - None Blocking. Items 3, 4, 6, 7 are fix-forward instructions for the
   product-manager work list (they change task wording, not the plan shape).
+---
+
+# Review — helpdesk-integration design challenge
+
+Run: feature-project. Input: `.agents/architecture.md` (helpdesk section). Verdict:
+**accepted with corrections** — no Blocking-level weaknesses; five corrections folded
+into the work list below.
+
+## Challenges and resolutions
+
+1. **R1 — is a new enum member the right hook vs the dead `IProvisioningConflictPolicy`?**
+   Challenge: the brief offers "a policy hook that suppresses DeleteColumn" as an
+   alternative; the design picks an enum mode and leaves the policy interface dead.
+   Resolution: enum mode accepted. The policy interface is about Conflict overrides;
+   overloading it would change Conflict semantics with no requirement. The dead interface
+   stays dead and is recorded as risk-accepted debt. **Correction:** the skip must emit a
+   warning AND a diagnostics event (mirroring the ApplyNonBreaking skip), not just a
+   result row — operators must see suppressed deletes in telemetry.
+
+2. **R2 — choice-drift breaking classification.**
+   Challenge: removing a choice that items still reference could orphan data; is
+   UpdateColumn (non-breaking) safe?
+   Resolution: accepted with a correction. Graph PATCH of `choice.choices` does not
+   delete item values; SharePoint keeps them. But the diff details must make removals
+   visible: add `choices.removed` / `choices.added` detail keys (in addition to
+   `choices.from`/`choices.to`) so operators can see exactly what changed. The executor
+   only needs `choices.to`.
+
+3. **R3 — additive `IGraphListClient` member is a breaking change for external
+   implementors.**
+   Challenge: the interface is public; adding `GetItemAsync` breaks out-of-tree mocks.
+   Resolution: accepted. The framework is pre-1.0 (0.1.0-dev), the sole implementor is
+   in-repo, and the alternative (separate `IGraphItemClient` interface) doubles the
+   surface for no consumer benefit. **Correction:** document the additive members in
+   ADR-0009 and the PR release notes.
+
+4. **R4 — empty changed-field set throws; unknown names ignored.**
+   Challenge: inconsistent error posture (throw vs ignore).
+   Resolution: accepted as designed — empty set is a caller bug (throw ArgumentException);
+   unknown names are defensive no-ops because the set may legitimately name fields the
+   model does not map (e.g. shared change lists across models). Documented in XML docs.
+
+5. **R5 — validator counts PEM+thumbprint as one mode; is that right?**
+   Challenge: two certificate inputs set could mean two different certs.
+   Resolution: accepted — when both are set, PEM wins at credential time (precedence
+   documented), so counting them as one mode matches runtime behaviour. **Correction:**
+   the validator must reject `CertificatePath` + `CertificateBase64` together as an
+   ambiguous configuration (fail with a clear message) rather than silently preferring
+   base64. Precedence applies only PEM-vs-thumbprint.
+
+6. **R6 — `$select` prefixing and raw passthrough.**
+   Challenge: callers may pass `Title` or `fields/Title`; raw `$filter` passthrough is an
+   injection-shaped API.
+   Resolution: accepted with correction — `GraphItemQueryOptions` XML docs must state
+   that Filter/OrderBy are passed through verbatim and the caller owns OData syntax and
+   value escaping (the framework does not parse OData). Select names get the `fields/`
+   prefix applied idempotently (already-prefixed names untouched).
+
+7. **R7 — flag-only configuration fails at token time.**
+   Challenge: `TokensSuppliedExternally = true` without the DI replacement passes
+   validation then fails at first use — late failure.
+   Resolution: accepted — the failure message must name the exact remedy
+   (`UseExternalGraphAccessTokenProvider`). This is the fail-closed default the design
+   wants; validation cannot check DI registrations.
+
+8. **General — `GraphListClientFactory.CreateOptionsSnapshot` field-by-field copy.**
+   Challenge: four new options must be copied there or they silently vanish for
+   repository-created clients.
+   Resolution: added as an explicit work-list item (T6) with a test asserting the
+   snapshot carries the new fields.
+
+## Verdict
+
+No Blocking weaknesses → no architect rework round. Corrections 1, 2, 5, 6, 8 are
+work-list items; 3, 4, 7 are documentation obligations carried into the coder contract.

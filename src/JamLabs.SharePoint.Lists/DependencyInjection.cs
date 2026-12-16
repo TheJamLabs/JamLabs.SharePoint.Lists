@@ -129,4 +129,23 @@ public static class DependencyInjection
         services.Replace(ServiceDescriptor.Singleton<IDistributedLockProvider, GraphDistributedLockProvider>());
         return services;
     }
+
+    /// <summary>
+    /// Registers an external Graph access-token provider (ADR-0009, R7). Organizations
+    /// configured with <c>TokensSuppliedExternally = true</c> obtain tokens through the
+    /// supplied factory instead of building a credential from the options.
+    /// </summary>
+    public static IServiceCollection UseExternalGraphAccessTokenProvider(
+        this IServiceCollection services,
+        Func<string, IGraphAccessTokenProvider> providerFactory)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(providerFactory);
+
+        services.Replace(ServiceDescriptor.Singleton<IGraphAccessTokenProviderFactory>(provider =>
+            new GraphAccessTokenProviderFactory(
+                provider.GetRequiredService<ISharePointConfigurationRegistry>(),
+                providerFactory)));
+        return services;
+    }
 }

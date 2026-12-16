@@ -34,8 +34,15 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
     public async Task<IReadOnlyList<SharePointListItemDocument>> GetItemsAsync(CancellationToken cancellationToken)
     {
+        return await GetItemsAsync(query: null, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<SharePointListItemDocument>> GetItemsAsync(
+        GraphItemQueryOptions query,
+        CancellationToken cancellationToken)
+    {
         var items = new List<SharePointListItemDocument>();
-        var requestUri = BuildItemsUri("?$expand=fields");
+        var requestUri = BuildItemsUri(BuildQuery(query));
 
         while (!string.IsNullOrWhiteSpace(requestUri))
         {
@@ -52,6 +59,31 @@ public sealed class GraphSharePointListClient : IGraphListClient
         }
 
         return items;
+    }
+
+    public async Task<SharePointListItemDocument> GetItemAsync(string itemId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            throw new ArgumentException("Item ID is required for point reads.", nameof(itemId));
+        }
+
+        using var request = await CreateRequestAsync(
+            HttpMethod.Get,
+            BuildItemUri(itemId, "?$expand=fields"),
+            cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            var payload = await SendAndReadAsync(request, "graph.list.get-item", cancellationToken).ConfigureAwait(false);
+            var item = JsonSerializer.Deserialize<GraphItemDto>(payload, SerializerOptions)
+                ?? throw new InvalidOperationException("Graph get-item response did not include an item payload.");
+            return ToDocument(item);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            throw new InvalidOperationException($"SharePoint list item '{itemId}' was not found.", ex);
+        }
     }
 
     public async Task<SharePointListItemDocument> UpsertAsync(SharePointListItemDocument item, CancellationToken cancellationToken)
@@ -210,6 +242,47 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
     private string BuildItemsUri(string? query = null) =>
         $"sites/{Uri.EscapeDataString(_options.SiteId)}/lists/{Uri.EscapeDataString(_options.ListId)}/items{query}";
+
+    private static string? BuildQuery(GraphItemQueryOptions? query)
+    {
+        if (query is null)
+        {
+            return "?$expand=fields";
+        }
+
+        var parts = new List<string> { "$expand=fields" };
+
+        if (query.Top is > 0)
+        {
+            parts.Add($"$top={query.Top.Value}");
+        }
+
+        if (query.Select is { Count: > 0 })
+        {
+            var selected = string.Join(
+                ",",
+                query.Select.Select(name =>
+                {
+                    var trimmed = name.Trim();
+                    return trimmed.StartsWith("fields/", StringComparison.OrdinalIgnoreCase)
+                        ? trimmed
+                        : $"fields/{trimmed}";
+                }));
+            parts.Add($"$select={selected}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.OrderBy))
+        {
+            parts.Add($"$orderby={query.OrderBy}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.Filter))
+        {
+            parts.Add($"$filter={query.Filter}");
+        }
+
+        return "?" + string.Join("&", parts);
+    }
 
     private string BuildItemUri(string itemId, string? query = null) =>
         $"sites/{Uri.EscapeDataString(_options.SiteId)}/lists/{Uri.EscapeDataString(_options.ListId)}/items/{Uri.EscapeDataString(itemId)}{query}";

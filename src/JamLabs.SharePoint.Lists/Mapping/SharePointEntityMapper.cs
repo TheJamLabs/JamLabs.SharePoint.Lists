@@ -74,6 +74,43 @@ public sealed class SharePointEntityMapper
             fields);
     }
 
+    /// <summary>
+    /// Maps only the named fields (ADR-0009). Special properties (ItemId, ETag,
+    /// Modified) are always carried when present. An empty set throws
+    /// <see cref="ArgumentException"/>; names that do not map to a
+    /// <c>[SharePointField]</c> on <typeparamref name="T"/> are ignored.
+    /// </summary>
+    public SharePointListItemDocument ToDocument<T>(T entity, IReadOnlyCollection<string> changedFieldNames)
+        where T : class, new()
+    {
+        ArgumentNullException.ThrowIfNull(entity);
+        ArgumentNullException.ThrowIfNull(changedFieldNames);
+        if (changedFieldNames.Count == 0)
+        {
+            throw new ArgumentException("At least one changed field name is required for a selective update.", nameof(changedFieldNames));
+        }
+
+        var metadata = _metadataProvider.GetMetadata<T>();
+        var fields = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        var changed = new HashSet<string>(changedFieldNames, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var field in metadata.Fields)
+        {
+            if (!changed.Contains(field.FieldName))
+            {
+                continue;
+            }
+
+            fields[field.FieldName] = ConvertForTransport(field.Property.GetValue(entity));
+        }
+
+        return new SharePointListItemDocument(
+            metadata.ItemIdProperty?.GetValue(entity)?.ToString(),
+            metadata.ETagProperty?.GetValue(entity)?.ToString(),
+            TryGetDateTimeOffset(metadata.ModifiedProperty?.GetValue(entity)),
+            fields);
+    }
+
     private static object? ConvertSpecialValue(object? value, Type targetType)
     {
         return value is null ? null : ConvertValue(value, targetType);

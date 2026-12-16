@@ -190,6 +190,30 @@ public sealed class SchemaDiffEngine : ISchemaDiffEngine
                 details["indexPolicy.to"] = declaredColumn.IndexPolicy;
             }
 
+            // Choice drift (ADR-0009): compared only when both sides declare choices;
+            // null on either side means "not declared/unknown" and is not compared.
+            // Drift is non-breaking: Graph PATCH of choice.choices keeps existing item values.
+            if (declaredColumn.ColumnType == SharePointColumnType.Choice &&
+                currentColumn.ColumnType == SharePointColumnType.Choice &&
+                declaredColumn.Choices is not null &&
+                currentColumn.Choices is not null)
+            {
+                var declaredChoices = declaredColumn.Choices;
+                var currentChoices = currentColumn.Choices;
+                if (!declaredChoices.SequenceEqual(currentChoices, StringComparer.Ordinal))
+                {
+                    needsUpdate = true;
+                    details["choices.from"] = string.Join(ChoiceSeparator, currentChoices);
+                    details["choices.to"] = string.Join(ChoiceSeparator, declaredChoices);
+                    var currentSet = currentChoices.ToHashSet(StringComparer.Ordinal);
+                    var declaredSet = declaredChoices.ToHashSet(StringComparer.Ordinal);
+                    var added = declaredChoices.Where(choice => !currentSet.Contains(choice)).ToArray();
+                    var removed = currentChoices.Where(choice => !declaredSet.Contains(choice)).ToArray();
+                    details["choices.added"] = added.Length == 0 ? null : string.Join(ChoiceSeparator, added);
+                    details["choices.removed"] = removed.Length == 0 ? null : string.Join(ChoiceSeparator, removed);
+                }
+            }
+
             if (!needsUpdate)
             {
                 operations.Add(new SchemaReconciliationOperation(

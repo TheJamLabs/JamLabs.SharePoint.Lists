@@ -128,3 +128,50 @@ Hindsight bank `coding-agent::JamLabs.SharePoint.Lists` EXISTS with pages:
 Core concepts, Component map, Initiatives and enhancements, Conventions and
 patterns, Key decisions and rationale. This research builds on them (no
 contradiction found). Reconciliation happens in the Hindsight stage.
+---
+
+# Research — helpdesk-integration run (R1–R7)
+
+Run: feature-project (helpdesk integration). Repo @ e83689c (main). Baseline: 57/57 tests green.
+Inputs: coordinator brief R1–R7, ADR-0001/0002/0007, GLOSSARY.md, QWEN.md, prior artifacts.
+
+## Touch-area findings (evidence)
+
+- **R1**: `SchemaDiffEngine` emits `DeleteColumn` (IsBreaking=true, IsAllowedInApplyNonBreaking=false)
+  for live-but-undeclared columns; `ProvisioningOrchestrator` executes them under
+  `ApplyAllAllowed` — no mode suppresses deletes. `IProvisioningConflictPolicy` exists in
+  Abstractions but is dead code (no impl/registration/call site). ADR-0001 stance: destructive
+  needs deliberate opt-in.
+- **R2**: `ExistingColumnSchema` lacks `Choices`; `ColumnSchemaDefinition` has it.
+  `SchemaDiffEngine` never compares choices; `GraphSchemaProvisioningAdapter.GetColumnsAsync`
+  never reads `choice.choices`; `BuildUpdateColumnPayload` never emits choice updates.
+- **R3**: `IGraphListClient` has no by-id read. `UpsertAsync` already sends If-Match from
+  `item.ETag` and maps 412→InvalidOperationException, but a fresh ETag requires reading the
+  whole list. Repositories expose only GetAll/Upsert/Delete.
+- **R4**: `SharePointEntityMapper.ToDocument` maps EVERY `[SharePointField]` property, so
+  repository upserts PATCH all mapped fields and clobber untouched columns. No changed-field
+  path exists.
+- **R5**: credential inputs are ClientSecret / CertificateThumbprint(+store) / ManagedIdentity
+  only. `GraphAccessTokenProvider.CreateCredential` = MI → secret → store-thumbprint.
+  Validator counts thumbprint as the certificate mode; PEM without thumbprint fails validation.
+  `GraphListClientFactory.CreateOptionsSnapshot` copies options field-by-field (new options
+  must be added there). `ExpirationMonitor` monitors store certs only.
+- **R6**: `GetItemsAsync(CancellationToken)` only; builds `?$expand=fields`, follows
+  `@odata.nextLink`. No `$top/$select/$orderby/$filter`.
+- **R7**: validator requires TenantId/ClientId/SiteId/ListId and credentialModeCount==1;
+  no "tokens supplied externally" mode; `GraphAccessTokenProviderFactory` has no seam for an
+  externally-supplied provider.
+
+## Constraints
+
+- Contracts in Abstractions, impls in main project; records positional (append optional
+  params at end = source-compatible); `IGraphListClient` sole implementor is in-repo
+  (pre-1.0, 0.1.0-dev → additive members acceptable, documented).
+- ADR first for semantic changes; next free ADR: **0009**.
+- Tests: xunit per-subsystem files + TestHelpers stubs; keep 57 green + add new.
+- Do NOT touch `.github/workflows/publish.yml`, `assurance-daily.yml` (issue #23 owns it;
+  `enable.py --check` reports it STALE — recorded, not this run's blocker).
+- R6 OData notes: item `$select` needs `fields/` prefix; `$top` is per-page (keep nextLink
+  loop); filter values need OData escaping.
+- R7 design note: external-token mode waives TenantId/ClientId/credential checks only when
+  explicitly opted in; SiteId/ListId stay required.

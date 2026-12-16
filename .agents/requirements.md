@@ -146,3 +146,128 @@ Access path for later stages: `gh` CLI authenticated as TheJamLabs (GH_TOKEN).
 - Dual-CI drift — mitigated by sync headers (T2.3/T3.4).
 - CAR commit-back permissions — T1.3 verifies.
 - Test split may surface latent failures — T5.1 requires full green before merge.
+---
+
+# Requirements — helpdesk-integration delivery plan (R1–R7)
+
+Run: feature-project. Inputs: `.agents/research.md` + `.agents/architecture.md` +
+`.agents/review.md` (helpdesk sections). Milestone: **Helpdesk integration (R1–R7)** (#2).
+Designer stage: **N/A** — this is a headless .NET library; no UI surfaces, no DESIGN.md
+contract applies (recorded in `.agents/pipeline.md`).
+
+## Epic E-HD — Helpdesk integration (R1–R7)
+
+As a helpdesk-integration developer, I want the SharePoint Lists framework to support
+no-delete schema reconciliation, choice-drift detection, optimistic-concurrency point
+reads, selective field updates, PEM certificate auth, queryable item reads, and an
+external-token credential seam, so that ticket/message synchronisation can run safely
+against production lists.
+
+### User story US-HD1 — Schema sync never deletes columns (R1)
+*Helpdesk need: §e9 / R-10 no-delete rule.*
+Acceptance criteria:
+- [ ] `ProvisioningExecutionMode.ReconcileNoDelete` exists (appended enum member).
+- [ ] In that mode, `DeleteColumn` operations are skipped (status Skipped), never executed;
+      a warning and a diagnostics event are emitted; the plan still shows the operation.
+- [ ] All other operation types behave as in `ApplyAllAllowed`.
+- [ ] Existing modes' behaviour unchanged (57 baseline tests still green).
+
+### User story US-HD2 — Choice drift is detected in schema sync (R2)
+- [ ] `ExistingColumnSchema` carries `Choices` (optional, appended parameter).
+- [ ] `GraphSchemaProvisioningAdapter` reads `choice.choices` from live columns.
+- [ ] `SchemaDiffEngine` compares declared vs live choices for Choice columns; drift →
+      non-breaking `UpdateColumn` with details `choices.from`, `choices.to`,
+      `choices.added`, `choices.removed`, `columnType`.
+- [ ] Null Choices on either side → no comparison (backward compatible).
+- [ ] `BuildUpdateColumnPayload` emits `choice.choices` for Choice updates.
+
+### User story US-HD3 — Point-read with ETag for optimistic concurrency (R3)
+- [ ] `IGraphListClient.GetItemAsync(itemId, ct)` returns the document with ItemId + ETag.
+- [ ] 404 → `InvalidOperationException` naming the item id.
+- [ ] `ConfiguredSharePointListRepository<T>.GetItemAsync` + `SharePointListRepository<T>`
+      passthrough return `T` with ItemId/ETag/Modified populated; diagnostics emitted.
+- [ ] Round trip: GetItemAsync → mutate → UpsertAsync sends If-Match (existing path).
+
+### User story US-HD4 — Selective field update (R4)
+- [ ] `SharePointEntityMapper.ToDocument<T>(entity, changedFieldNames)` overload writes
+      only the named fields (+ special properties); empty set → ArgumentException;
+      unknown names ignored (documented).
+- [ ] `ConfiguredSharePointListRepository<T>.UpsertAsync(item, changedFieldNames, ct)`
+      overload + `SharePointListRepository<T>` passthrough.
+- [ ] Full-document `UpsertAsync` unchanged (backward compatible).
+
+### User story US-HD5 — PEM certificate authentication (R5)
+- [ ] Options: `CertificatePath`, `CertificateBase64`, `CertificatePassword`.
+- [ ] `GraphAccessTokenProvider` prefers base64 PEM, then path PEM, then store thumbprint;
+      both PEM inputs set → InvalidOperationException; unparseable PEM → clear error.
+- [ ] Validator: certificate mode = thumbprint OR path OR base64; path+base64 together →
+      fail (ambiguous); PEM+secret or PEM+MI → multi-source fail; external-token mode waives.
+- [ ] `ExpirationMonitor` parses PEM certs and alerts on expiry; unreadable PEM → Error
+      alert `certificate-pem-unreadable` (never crashes).
+- [ ] `GraphListClientFactory.CreateOptionsSnapshot` copies the new fields.
+
+### User story US-HD6 — Query options on item reads (R6)
+- [ ] `GraphItemQueryOptions(Top, Select, OrderBy, Filter)` record with XML docs stating
+      verbatim passthrough of Filter/OrderBy (caller owns OData syntax/escaping).
+- [ ] `IGraphListClient.GetItemsAsync(GraphItemQueryOptions, ct)` overload; existing
+      method delegates. Query built as `$expand=fields` + `$top` + `$select=fields/...`
+      (idempotent prefix) + `$orderby` + `$filter`; nextLink pagination preserved.
+- [ ] Repository `GetAllAsync(GraphItemQueryOptions, ct)` overload + passthrough.
+
+### User story US-HD7 — External-token credential seam (R7)
+- [ ] `SharePointListOptions.TokensSuppliedExternally` (default false).
+- [ ] Validator waives TenantId/ClientId/credential-count when true; keeps SiteId/ListId/
+      BaseUrl/Scope/ExpirationWarningDays.
+- [ ] `UseExternalGraphAccessTokenProvider(Func<string, IGraphAccessTokenProvider>)`
+      DI extension (Replace pattern).
+- [ ] Default provider with the flag set and no credential → InvalidOperationException
+      naming `UseExternalGraphAccessTokenProvider`.
+
+## Exhaustive work list (the coder's contract — ordered by dependency)
+
+| ID | Item | Story | Files (expected) |
+|----|------|-------|------------------|
+| T1 | ADR-0009: helpdesk integration decisions (no-delete mode, choice-drift classification, additive interface members, explicit changed-field API, PEM precedence, query passthrough, external-token seam) | all | `docs/adr/ADR-0009-helpdesk-integration.md` (new) |
+| T2 | R1: `ReconcileNoDelete` enum member + orchestrator skip branch (warning + diagnostics + result) | US-HD1 | `Abstractions/Provisioning/ProvisioningContracts.cs`, `Provisioning/ProvisioningOrchestrator.cs` |
+| T3 | R2: `ExistingColumnSchema.Choices` + adapter reads `choice.choices` + diff engine comparison + update payload | US-HD2 | `Abstractions/.../ProvisioningContracts.cs`, `Provisioning/GraphSchemaProvisioningAdapter.cs`, `Provisioning/SchemaDiffEngine.cs` |
+| T4 | R3: `GetItemAsync` on client interface + implementation + repositories | US-HD3 | `Graph/IGraphListClient.cs`, `Graph/GraphSharePointListClient.cs`, `Repositories/ConfiguredSharePointListRepository.cs`, `Repositories/SharePointListRepository.cs` |
+| T5 | R4: selective `ToDocument` overload + repository `UpsertAsync` overload | US-HD4 | `Mapping/SharePointEntityMapper.cs`, `Repositories/ConfiguredSharePointListRepository.cs`, `Repositories/SharePointListRepository.cs` |
+| T6 | R5: PEM options + provider precedence + validator + monitor + snapshot copy | US-HD5 | `Options/SharePointListOptions.cs`, `Graph/GraphAccessTokenProvider.cs`, `Validation/SharePointListOptionsValidator.cs`, `Monitoring/ExpirationMonitor.cs`, `Graph/GraphListClientFactory.cs` |
+| T7 | R6: `GraphItemQueryOptions` + client overload + query builder + repository overload | US-HD6 | `Graph/GraphItemQueryOptions.cs` (new), `Graph/IGraphListClient.cs`, `Graph/GraphSharePointListClient.cs`, `Repositories/*` |
+| T8 | R7: `TokensSuppliedExternally` + validator waiver + `UseExternalGraphAccessTokenProvider` + fail-closed message | US-HD7 | `Options/SharePointListOptions.cs`, `Validation/SharePointListOptionsValidator.cs`, `Graph/GraphAccessTokenProvider.cs`, `DependencyInjection.cs` |
+| T9 | Tests: one new test file per story (ProvisioningNoDeleteTests, SchemaChoiceDriftTests, GraphPointReadTests, SelectiveUpdateTests, PemCertificateTests, GraphQueryOptionsTests, ExternalTokenSeamTests) + snapshot-copy test | all | `tests/JamLabs.SharePoint.Lists.Tests/*.cs` (new) |
+| T10 | GLOSSARY.md: add terms (no-delete reconciliation, choice drift, point-read, selective update, PEM credential, external-token mode) | all | `GLOSSARY.md` |
+| T11 | README: document the seven capabilities with short usage snippets | all | `README.md` |
+
+## Issue numbers (materialised 2026-12-16, milestone "Helpdesk integration (R1-R7)" #2)
+
+| Item | Issue |
+|------|-------|
+| Epic E-HD | #42 |
+| US-HD1 (R1) | #43 |
+| US-HD2 (R2) | #44 |
+| US-HD3 (R3) | #45 |
+| US-HD4 (R4) | #46 |
+| US-HD5 (R5) | #47 |
+| US-HD6 (R6) | #48 |
+| US-HD7 (R7) | #49 |
+| T1 ADR-0009 | #50 |
+| T2 R1 no-delete mode | #51 |
+| T3 R2 choices/drift | #52 |
+| T4 R3 point-read | #53 |
+| T5 R4 selective update | #54 |
+| T6 R5 PEM certificates | #55 |
+| T7 R6 query options | #56 |
+| T8 R7 external-token seam | #57 |
+| T9 tests | #58 |
+| T10 GLOSSARY | #59 |
+| T11 README | #60 |
+
+Board: project board sync recorded in `.agents/pipeline.md` (gate record).
+
+## Risks
+
+- Additive public-surface changes (documented in ADR-0009 + PR notes).
+- PEM parsing behaviour differs per platform; .NET 10 `CreateFromPem` is cross-platform —
+  tests use a generated self-signed cert to prove the parse path.
+- Choice-drift details keys are new contract surface for `SchemaReconciliationOperation.Details`.

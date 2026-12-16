@@ -224,6 +224,33 @@ public sealed class ProvisioningOrchestrator : IProvisioningOrchestrator
                 continue;
             }
 
+            if (mode == ProvisioningExecutionMode.ReconcileNoDelete &&
+                operation.OperationType == SchemaReconciliationOperationType.DeleteColumn)
+            {
+                // No-delete reconciliation (ADR-0009): the plan still reports the drift,
+                // but column deletion is never executed.
+                warnings.Add(
+                    $"Skipped DeleteColumn for '{operation.ListName}/{operation.ColumnName}': no-delete reconciliation mode suppresses column deletion.");
+                results.Add(new ProvisioningOperationResult(
+                    operation.ListName,
+                    operation.ColumnName,
+                    operation.OperationType,
+                    ProvisioningOperationStatus.Skipped,
+                    operation.IsBreaking,
+                    "Skipped by ReconcileNoDelete policy.",
+                    null));
+                await EmitOperationDiagnosticsAsync(
+                    operation,
+                    organizationKey,
+                    declaredSchema.ModelName,
+                    ProvisioningOperationStatus.Skipped,
+                    "Operation skipped by ReconcileNoDelete policy.",
+                    null,
+                    Stopwatch.GetElapsedTime(operationStart),
+                    cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
             ProvisioningExecutionOutcome execution;
             try
             {
