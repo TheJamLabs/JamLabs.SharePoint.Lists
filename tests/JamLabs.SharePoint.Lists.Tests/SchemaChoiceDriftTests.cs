@@ -145,6 +145,8 @@ public sealed class SchemaChoiceDriftTests
     [Fact]
     public async Task GraphSchemaProvisioningAdapter_reads_choice_choices_from_live_columns()
     {
+        // R2 fix (gap 10): the LIVE Graph columns shape carries "choiceChoices" as a sibling array;
+        // the read side must prefer it over the nested fixture shape.
         var registry = TestHelpers.CreateRegistry(builder =>
         {
             builder.AddOrganization("org-a", options =>
@@ -170,7 +172,8 @@ public sealed class SchemaChoiceDriftTests
                           "id": "col-1",
                           "name": "Category",
                           "columnGroup": "Custom",
-                          "choice": { "choices": ["General", "Urgent", "Blocked"] },
+                          "choice": { "choices": ["StaleFixtureValue"] },
+                          "choiceChoices": ["General", "Urgent", "Blocked"],
                           "text": {}
                         }
                       ]

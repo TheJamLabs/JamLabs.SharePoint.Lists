@@ -15,6 +15,8 @@ internal static class FrameworkErrorClassifier
                 FrameworkErrorCategory.Authorization,
             HttpRequestException { StatusCode: HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed } =>
                 FrameworkErrorCategory.SchemaConflict,
+            HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } =>
+                FrameworkErrorCategory.GraphTransientFailure,
             HttpRequestException { StatusCode: HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout } =>
                 FrameworkErrorCategory.GraphTransientFailure,
             HttpRequestException => FrameworkErrorCategory.GraphPermanentFailure,

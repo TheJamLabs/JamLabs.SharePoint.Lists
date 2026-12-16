@@ -784,6 +784,14 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
 
     private static IReadOnlyList<string>? TryGetChoices(JsonElement column)
     {
+        // R2 fix (Helpdesk §c2 parity, gap 10): the LIVE Graph columns response carries the choice
+        // set as a sibling "choiceChoices" array on the column; the nested "choice.choices" shape
+        // is the fixture shape. Read the live shape first, fall back to the fixture shape.
+        if (column.TryGetProperty("choiceChoices", out var topChoices) && topChoices.ValueKind == JsonValueKind.Array)
+        {
+            return ReadStringArray(topChoices);
+        }
+
         if (!column.TryGetProperty("choice", out var choice) || choice.ValueKind != JsonValueKind.Object)
         {
             return null;
@@ -794,10 +802,13 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             return null;
         }
 
-        return choices.EnumerateArray()
+        return ReadStringArray(choices);
+    }
+
+    private static IReadOnlyList<string> ReadStringArray(JsonElement array) =>
+        array.EnumerateArray()
             .Select(item => item.ValueKind == JsonValueKind.String ? item.GetString() ?? string.Empty : item.GetRawText())
             .ToArray();
-    }
 
     private static string BuildListCacheKey(string organizationKey, string listName) =>
         $"{organizationKey}::{listName}";
