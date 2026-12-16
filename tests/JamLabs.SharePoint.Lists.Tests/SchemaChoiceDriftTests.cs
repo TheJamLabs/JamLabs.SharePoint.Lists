@@ -280,4 +280,109 @@ public sealed class SchemaChoiceDriftTests
             .ToArray();
         Assert.Equal(new[] { "General", "Urgent" }, choices);
     }
+
+    [Fact]
+    public async Task GraphSchemaProvisioningAdapter_reads_live_choice_choices_without_nested_choice_object()
+    {
+        // W-044: the LIVE Graph fields API (GET .../fields) does not echo the nested choice object on a
+        // read; it carries the choice set as a sibling "choiceChoices" array. The read side must detect a
+        // choice column from that array alone (no nested "choice" object present).
+        var registry = TestHelpers.CreateRegistry(builder =>
+        {
+            builder.AddOrganization("org-a", options =>
+            {
+                options.TenantId = "tenant";
+                options.ClientId = "client";
+                options.SiteId = "site";
+                options.ListId = "list-id";
+                options.ClientSecret = "secret";
+            }, isDefault: true);
+        });
+
+        var adapter = new GraphSchemaProvisioningAdapter(
+            registry,
+            new StubTokenFactory(),
+            new StubHttpClientFactory(new StubHttpMessageHandler(_ =>
+                new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = TestHelpers.CreateJsonContent("""
+                    {
+                      "value": [
+                        {
+                          "id": "col-1",
+                          "name": "Category",
+                          "columnGroup": "Custom",
+                          "choiceChoices": ["General", "Urgent", "Blocked"],
+                          "text": {}
+                        }
+                      ]
+                    }
+                    """)
+                })));
+
+        var schema = await adapter.GetCurrentSchemaAsync(
+            "org-a",
+            "RiskRegister",
+            CancellationToken.None,
+            listId: "list-id",
+            enableNameFallback: false);
+
+        Assert.NotNull(schema);
+        var column = Assert.Single(schema!.Columns);
+        Assert.Equal(SharePointColumnType.Choice, column.ColumnType);
+        Assert.NotNull(column.Choices);
+        Assert.Equal(new[] { "General", "Urgent", "Blocked" }, column.Choices);
+    }
+
+    [Fact]
+    public async Task GraphSchemaProvisioningAdapter_handler_seam_intercepts_every_graph_call()
+    {
+        // W-044 test seam: the handlerOverride constructor parameter stands an injected HttpMessageHandler
+        // in for the named HttpClient, so tests can exercise the adapter's wire without reworking the
+        // resilience registration. The seam must intercept the columns read the same way the factory client
+        // would, and the Bearer stamp must still run.
+        var registry = TestHelpers.CreateRegistry(builder =>
+        {
+            builder.AddOrganization("org-a", options =>
+            {
+                options.TenantId = "tenant";
+                options.ClientId = "client";
+                options.SiteId = "site";
+                options.ListId = "list-id";
+                options.ClientSecret = "secret";
+            }, isDefault: true);
+        });
+
+        HttpRequestMessage? captured = null;
+        var seamHandler = new StubHttpMessageHandler(request =>
+        {
+            captured = request;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = TestHelpers.CreateJsonContent("""{"value":[]}"""),
+            };
+        });
+        var adapter = new GraphSchemaProvisioningAdapter(
+            registry,
+            new StubTokenFactory(),
+            new StubHttpClientFactory(new StubHttpMessageHandler(_ =>
+                new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = TestHelpers.CreateJsonContent("""{"value":[]}"""),
+                })),
+            seamHandler);
+
+        var schema = await adapter.GetCurrentSchemaAsync(
+            "org-a",
+            "RiskRegister",
+            CancellationToken.None,
+            listId: "list-id",
+            enableNameFallback: false);
+
+        Assert.NotNull(schema);
+        Assert.NotNull(captured);
+        Assert.Equal(HttpMethod.Get, captured!.Method);
+        Assert.True(captured.Headers.Authorization?.Scheme == "Bearer");
+        Assert.Contains("/columns", captured.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+    }
 }
