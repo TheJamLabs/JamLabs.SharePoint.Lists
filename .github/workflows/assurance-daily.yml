@@ -51,15 +51,19 @@ jobs:
       - name: Install pip-audit
         run: pip install pip-audit==2.9.0
 
+      # trivy <= v0.69.0 releases carry no downloadable assets (upstream
+      # stripped them); v0.69.3 is the first version with assets again.
+      # Bump deliberately; keep the checksum verification.
       - name: Install trivy
         run: |
           curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
-            | sh -s -- -b /usr/local/bin v0.61.1
+            | sh -s -- -b /usr/local/bin v0.69.3
 
+      # The runner is macOS ARM64 — use the darwin_arm64 asset, not linux_x64.
       - name: Install gitleaks
         run: |
           curl -sSfL -o /tmp/gitleaks.tgz \
-            https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz
+            https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_darwin_arm64.tar.gz
           tar -xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
 
       - name: Scan and write CAR
