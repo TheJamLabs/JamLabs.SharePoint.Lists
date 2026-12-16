@@ -143,6 +143,30 @@ Notes:
 
 ---
 
+# Implementation — CAR runner fixes (branch car-runner-fixes)
+
+Two defects in `.github/workflows/assurance-daily.yml` blocked the CAR
+pipeline on the self-hosted macOS ARM64 runner (runs 49021264182,
+49022084810, 49022443958, 49730341696):
+
+1. **trivy v0.61.1 has no downloadable assets** — upstream stripped the
+   release assets for trivy <= v0.69.0 (verified via the GitHub API:
+   `releases/tags/v0.61.1` → 404, `v0.62.0`–`v0.69.0` → 0 assets;
+   `v0.69.3` → 47 assets). The installer's checksum download 404s and
+   the piped script exits 1 with no visible error. Bumped the pin to
+   **v0.69.3** (first version with assets again); checksum verification
+   retained.
+2. **gitleaks asset was linux_x64** on a macOS ARM64 runner — the binary
+   would not execute. Switched to `gitleaks_8.24.3_darwin_arm64.tar.gz`
+   (asset verified to exist in the v8.24.3 release).
+
+Runner-side prerequisites already fixed by the user on the Mac:
+`/Users/runner` ownership (setup-python hostedtoolcache), passwordless
+sudo for `/usr/sbin/installer` (sudoers.d/gh-runner-installer), and
+`/usr/local/bin` owned by `james` (scanner install target).
+
+---
+
 # Implementation — helpdesk integration (R1–R7)
 
 Run: feature delivery (lead-dispatched full chain). Contract:
