@@ -46,17 +46,20 @@ public sealed class GraphPointReadTests
     }
 
     [Fact]
-    public async Task GetItemAsync_maps_404_to_invalid_operation_naming_the_item()
+    public async Task GetItemAsync_maps_404_to_typed_not_found_naming_the_item()
     {
         var client = TestHelpers.CreateGraphListClient(
             new StubGraphAccessTokenProvider(),
             new StubHttpMessageHandler(_ =>
                 new HttpResponseMessage(HttpStatusCode.NotFound)));
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+        // §c2 parity: a point-read 404 is a typed GraphItemNotFoundException (an HttpRequestException
+        // subclass), so base-type catches keep working and consumers can discriminate it.
+        var ex = await Assert.ThrowsAsync<GraphItemNotFoundException>(
             () => client.GetItemAsync("missing-item", CancellationToken.None));
 
         Assert.Contains("missing-item", ex.Message, StringComparison.Ordinal);
+        Assert.Equal("missing-item", ex.ItemId);
     }
 
     [Fact]

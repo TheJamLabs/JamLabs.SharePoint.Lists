@@ -1,4 +1,4 @@
-namespace JamLabs.SharePoint.Lists.Mapping;
+namespace JamLabs.SharePoint.Lists.Graph;
 
 public sealed record SharePointListItemDocument(
     string? ItemId,

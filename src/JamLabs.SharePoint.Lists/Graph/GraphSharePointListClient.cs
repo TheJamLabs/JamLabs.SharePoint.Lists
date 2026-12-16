@@ -14,6 +14,8 @@ public sealed class GraphSharePointListClient : IGraphListClient
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
     private readonly IGraphAccessTokenProvider _accessTokenProvider;
     private readonly HttpClient _httpClient;
+    private readonly HttpMessageHandler? _handlerOverride;
+    private readonly HttpClient? _handlerClient;
     private readonly IMetricsEmitter _metricsEmitter;
     private readonly SharePointListOptions _options;
     private readonly string _organizationKey;
@@ -24,13 +26,39 @@ public sealed class GraphSharePointListClient : IGraphListClient
         string organizationKey,
         IGraphAccessTokenProvider accessTokenProvider,
         IMetricsEmitter metricsEmitter)
+        : this(httpClient, options, organizationKey, accessTokenProvider, metricsEmitter, handlerOverride: null)
+    {
+    }
+
+    /// <summary>
+    /// Test seam (Helpdesk §c2 parity, gap 9): when <paramref name="handlerOverride"/> is supplied,
+    /// every request is sent through an HttpClient built on that handler instead of the injected
+    /// <paramref name="httpClient"/> — tests can stand a fake <see cref="HttpMessageHandler"/> in
+    /// for the wire without reworking the named-client registration.
+    /// </summary>
+    public GraphSharePointListClient(
+        HttpClient httpClient,
+        SharePointListOptions options,
+        string organizationKey,
+        IGraphAccessTokenProvider accessTokenProvider,
+        IMetricsEmitter metricsEmitter,
+        HttpMessageHandler? handlerOverride)
     {
         _httpClient = httpClient;
+        _handlerOverride = handlerOverride;
+        _handlerClient = handlerOverride is null
+            ? null
+            : new HttpClient(handlerOverride, disposeHandler: false)
+            {
+                BaseAddress = httpClient.BaseAddress,
+            };
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _organizationKey = organizationKey;
         _accessTokenProvider = accessTokenProvider;
         _metricsEmitter = metricsEmitter;
     }
+
+    private HttpClient Client => _handlerClient ?? _httpClient;
 
     public async Task<IReadOnlyList<SharePointListItemDocument>> GetItemsAsync(CancellationToken cancellationToken)
     {
@@ -41,9 +69,25 @@ public sealed class GraphSharePointListClient : IGraphListClient
         GraphItemQueryOptions? query,
         CancellationToken cancellationToken)
     {
-        var items = new List<SharePointListItemDocument>();
-        var requestUri = BuildItemsUri(BuildQuery(query));
+        var page = await ReadPageAsync(query ?? new GraphItemQueryOptions(), cancellationToken).ConfigureAwait(false);
+        return page.Items;
+    }
 
+    public async Task<GraphListPage> ReadPageAsync(
+        GraphItemQueryOptions query,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        var items = new List<SharePointListItemDocument>();
+
+        // A continuation token is Graph's @odata.nextLink verbatim: it is honoured as the very
+        // first request (a resume), and no query string is re-derived on the resume path.
+        var requestUri = string.IsNullOrWhiteSpace(query.ContinuationToken)
+            ? BuildItemsUri(BuildQuery(query))
+            : query.ContinuationToken!;
+
+        string? nextLink = null;
         while (!string.IsNullOrWhiteSpace(requestUri))
         {
             using var request = await CreateRequestAsync(
@@ -55,10 +99,13 @@ public sealed class GraphSharePointListClient : IGraphListClient
             var envelope = JsonSerializer.Deserialize<GraphItemsEnvelope>(payload, SerializerOptions) ?? new GraphItemsEnvelope();
 
             items.AddRange(envelope.Value.Select(ToDocument));
-            requestUri = envelope.NextLink;
+            nextLink = envelope.NextLink;
+            requestUri = query.FollowAllPages ? nextLink! : string.Empty;
         }
 
-        return items;
+        return query.FollowAllPages
+            ? new GraphListPage(items, null)
+            : new GraphListPage(items, string.IsNullOrWhiteSpace(nextLink) ? null : nextLink);
     }
 
     public async Task<SharePointListItemDocument> GetItemAsync(string itemId, CancellationToken cancellationToken)
@@ -82,7 +129,10 @@ public sealed class GraphSharePointListClient : IGraphListClient
         }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
-            throw new InvalidOperationException($"SharePoint list item '{itemId}' was not found.", ex);
+            throw new GraphItemNotFoundException(
+                $"SharePoint list item '{itemId}' was not found.",
+                itemId,
+                ex);
         }
     }
 
@@ -120,9 +170,14 @@ public sealed class GraphSharePointListClient : IGraphListClient
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
         {
             // If-Match failed: the item was modified by another process since it was read.
-            throw new InvalidOperationException(
-                $"Graph item {item.ItemId} was modified by another process; the update was rejected (412 precondition failed). Re-read the item and retry.",
-                ex);
+            // EnsureSuccessAndReadAsync already threw the typed GraphConflictException carrying the
+            // stored eTag; rethrow it with the item id attached (no double-wrap).
+            throw ex switch
+            {
+                GraphConflictException conflict when conflict.ItemId is null =>
+                    new GraphConflictException(conflict.Message, item.ItemId, conflict.StoredETag, conflict),
+                _ => ex,
+            };
         }
 
         using var fetchRequest = await CreateRequestAsync(
@@ -158,6 +213,13 @@ public sealed class GraphSharePointListClient : IGraphListClient
         var accessToken = await _accessTokenProvider.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+        if (method == HttpMethod.Get)
+        {
+            // §c2 parity (Helpdesk GraphTicketStore): list reads carry Prefer: paginate so Graph
+            // returns @odata.nextLink cursors instead of a single capped page.
+            request.Headers.TryAddWithoutValidation("Prefer", "paginate");
+        }
 
         if (etag is not null)
         {
@@ -196,11 +258,42 @@ public sealed class GraphSharePointListClient : IGraphListClient
             return payload;
         }
 
+        // §c2 parity: the wire errors the consumer discriminates get typed exceptions; every
+        // typed error derives from HttpRequestException so base-type catches keep working.
+        // 404 is deliberately NOT typed here: point reads map it to their own not-found semantics
+        // (null or a caller-supplied message), and a blanket typed 404 would change that contract.
+        switch (response.StatusCode)
+        {
+            case System.Net.HttpStatusCode.TooManyRequests:
+                var retryAfter = response.Headers.RetryAfter?.Delta is { } delta
+                    ? (int)delta.TotalSeconds
+                    : 0;
+                throw new GraphThrottledException(
+                    retryAfter,
+                    $"Graph request failed with 429 (TooManyRequests). Retry-After: {retryAfter}s. Payload: {payload}",
+                    new HttpRequestException(
+                        $"Graph request failed with {(int)response.StatusCode} ({response.ReasonPhrase}).",
+                        null,
+                        response.StatusCode));
+            case System.Net.HttpStatusCode.PreconditionFailed:
+                throw new GraphConflictException(
+                    $"Graph request failed with 412 (PreconditionFailed): the item was modified by another process; re-read and retry. Payload: {payload}",
+                    itemId: null,
+                    storedETag: StripQuotes(response.Headers.ETag?.Tag),
+                    inner: new HttpRequestException(
+                        $"Graph request failed with {(int)response.StatusCode} ({response.ReasonPhrase}).",
+                        null,
+                        response.StatusCode));
+        }
+
         throw new HttpRequestException(
             $"Graph request failed with {(int)response.StatusCode} ({response.ReasonPhrase}). Payload: {payload}",
             null,
             response.StatusCode);
     }
+
+    private static string? StripQuotes(string? tag) =>
+        tag is null ? null : (tag.Length >= 2 && tag[0] == '"' && tag[^1] == '"' ? tag[1..^1] : tag);
 
     private async Task<string> SendAndReadAsync(
         HttpRequestMessage request,
@@ -211,7 +304,7 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            using var response = await Client.SendAsync(request, cancellationToken).ConfigureAwait(false);
             var payload = await EnsureSuccessAndReadAsync(response, cancellationToken).ConfigureAwait(false);
             await _metricsEmitter.EmitGraphRequestAsync(
                 new GraphRequestMetric(
@@ -254,7 +347,9 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
         if (query.Top is > 0)
         {
-            parts.Add($"$top={query.Top.Value}");
+            // §c2 parity: $top is clamped to the framework's 1..200 page ceiling, never sent raw.
+            var top = Math.Clamp(query.Top.Value, GraphItemQueryOptions.MinTop, GraphItemQueryOptions.MaxTop);
+            parts.Add($"$top={top}");
         }
 
         if (query.Select is { Count: > 0 })
