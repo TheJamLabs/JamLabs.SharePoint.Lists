@@ -230,3 +230,38 @@ locally: status gives `.agents/car/`; `git ls-files --others --modified
 Fix: enumerate with `git ls-files --others --modified -- .agents/car`
 and skip non-files. Verified locally against a simulated untracked
 `.agents/car/` tree. No protection settings changed.
+
+---
+
+# Implementation — CAR artifact-only (branch car-artifact-only)
+
+User decision (issue #23): DROP COMMIT-BACK. The CAR record stays a
+workflow run artifact instead of being committed to protected main.
+
+Rationale (recorded in ADR-0005 Amendment 1):
+- The protected-branch hook rejects both git push (GH006, run
+  49730796915) and Contents-API writes (HTTP 409, run 49757268358) by
+  the job's token actor, because a direct write cannot carry the required
+  `build` status check.
+- A ruleset bypass for the GitHub Actions actor is unavailable on this
+  personal repository ("must be part of the ruleset source or owner
+  organization"), and the available token cannot configure ruleset bypass
+  actors at all.
+
+Changes:
+- `.github/workflows/assurance-daily.yml`: removed the "Commit CAR record
+  back" step entirely; `permissions` dropped from `contents: write` to
+  `contents: read`; artifact renamed to
+  `car-record-<run_id>-attempt-<run_number>` (upload-artifact@v4, 30-day
+  retention, path `.agents/car`). Scan, independent verify, and exit
+  semantics unchanged: findings never fail the job; an inadmissible CAR
+  does.
+- `docs/adr/ADR-0005-car-daily-assurance.md`: Amendment 1 added per the
+  ADR's amendment rule (context, decision, alternatives, consequences);
+  superseded passages struck through.
+- README Operations section and GLOSSARY.md CAR entry updated to describe
+  artifact retention.
+
+Verification: workflow YAML parses; no production code touched (workflow +
+docs only), so dotnet build/test are unaffected. Workflow NOT dispatched
+before merge, per instruction.
