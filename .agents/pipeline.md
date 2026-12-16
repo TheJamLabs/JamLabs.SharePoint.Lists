@@ -72,3 +72,60 @@ and file the standards-gap-closure backlog on GitHub.
   #18–#20, #23–#24) then US1 (#9, tasks #15–#17) — the two Blocking gaps.
 - Prompt suggestion: "Implement milestone 'Standards gap closure' (#1) for
   TheJamLabs/JamLabs.SharePoint.Lists per .agents/requirements.md."
+---
+
+# Pipeline state ledger — helpdesk-integration run (R1–R7)
+
+## Objective
+
+Deliver helpdesk-integration requirements R1–R7 as a feature on the framework:
+no-delete reconciliation (R1), choice drift on ExistingColumnSchema (R2), point-read
+with ETag (R3), selective field update (R4), PEM certificate support (R5), query
+options on GetItemsAsync (R6), external-token credential seam (R7).
+
+**Done means:** R1–R7 implemented (or explicitly deferred with recorded reasons),
+backlog materialised on GitHub, tests green, ONE open PR against main (not merged),
+final report per requirement + PR link + user decisions.
+
+## Context
+
+- Worktree branch `openhands/5d1699d9-d710-4533-a144-a2f104ed7898` off main @ e83689c.
+- Baseline: `dotnet test` 57/57 green.
+- Constraints: do NOT touch `.github/workflows/publish.yml` (ADR-0008/issue #38) or
+  `.github/workflows/assurance-daily.yml` (issue #23 mid-debugging). CAR check reports
+  assurance-daily.yml STALE vs template — recorded; owned by issue #23, not this run.
+- Another worker handles CI/protection concurrently; changes confined to src/, tests/,
+  docs/, .agents/, GLOSSARY.md, README.md and the GitHub backlog.
+
+## Stage status
+
+| Stage | Artifact | Status |
+|---|---|---|
+| Research | .agents/research.md (helpdesk section) | done |
+| Architect | .agents/architecture.md (helpdesk section) | done |
+| Reviewer | .agents/review.md (helpdesk section) | done — accepted with corrections, no Blocking |
+| Product Manager | .agents/requirements.md (helpdesk section) | done |
+| Designer | N/A | headless .NET library; no UI surfaces, no DESIGN.md contract. Recorded here per skill rule. |
+| GitHub backlog | milestone #2 + epic/stories/tasks | (gate — see below) |
+| Coder | .agents/implementation.md | pending |
+| QA / Security | .agents/qa.md / .agents/security.md | pending |
+| DevOps / Documentation / Hindsight / Reporter | — | pending |
+
+## Rework rounds
+
+- architect→reviewer: 0 (review accepted with corrections; no Blocking weaknesses).
+
+## GitHub backlog gate (HARD GATE — passed 2026-12-16)
+
+- Access: gh CLI via GH_TOKEN (account TheJamLabs); origin = GitHub.
+- Labels: existing schema reused (feature, user-story, task, kind/*, blocked,
+  needs-review) — no new labels needed.
+- Milestone: #1 "Standards gap closure" CLOSED (all 27 items done); new milestone
+  #2 "Helpdesk integration (R1-R7)" created with the run's Done-means objective.
+- Issues materialised (19): epic #42; stories #43–#49 (US-HD1..US-HD7);
+  tasks #50–#60 (T1..T11). Every work-list item in `.agents/requirements.md`
+  (helpdesk section) has an issue number recorded there.
+- Board: project board 10 "Standards gap closure" (this repo's board) — all 19
+  items added, status Todo (Backlog). Coder moves items to In Progress as it
+  works; close-out moves them to Done.
+- Deferrals: none.

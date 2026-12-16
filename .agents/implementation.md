@@ -164,3 +164,31 @@ Runner-side prerequisites already fixed by the user on the Mac:
 `/Users/runner` ownership (setup-python hostedtoolcache), passwordless
 sudo for `/usr/sbin/installer` (sudoers.d/gh-runner-installer), and
 `/usr/local/bin` owned by `james` (scanner install target).
+
+---
+
+# Implementation — helpdesk integration (R1–R7)
+
+Run: feature delivery (lead-dispatched full chain). Contract:
+`.agents/requirements.md` (R1–R7). ADR: `docs/adr/ADR-0009-helpdesk-integration.md`.
+Baseline verified before changes: build 0 errors; 57/57 tests passing.
+
+## Work-list status
+
+| ID | Requirement | Status | Files touched | Validation |
+|----|-------------|--------|---------------|------------|
+| R1 | No-delete reconciliation mode | done | `ProvisioningContracts.cs` (`ProvisioningExecutionMode.ReconcileNoDelete`), `ProvisioningOrchestrator.cs`, `GraphSchemaProvisioningAdapter.cs` | `ProvisioningNoDeleteTests.cs` — DeleteColumn skipped, drift visible in plan, other ops applied |
+| R2 | Choices on ExistingColumnSchema + choice drift | done | `ProvisioningContracts.cs` (`ExistingColumnSchema.Choices`), `GraphSchemaProvisioningAdapter.cs` (`choiceChoices` read), `SchemaDiffEngine.cs` (drift details) | `SchemaChoiceDriftTests.cs` — drift → non-breaking UpdateColumn with choices.from/to/added/removed |
+| R3 | Point-read GetItemAsync with ETag | done | `IGraphListClient.cs`, `GraphSharePointListClient.cs` (`GetItemAsync`), `ConfiguredSharePointListRepository.cs` | `GraphPointReadTests.cs` — ETag round-trips into If-Match on upsert; 412 path documented |
+| R4 | Selective field update | done | `SharePointEntityMapper.cs` (`ToDocument(record, changedFields)`), `ConfiguredSharePointListRepository.cs` | `SelectiveUpdateTests.cs` — only changed columns written |
+| R5 | PEM certificate support | done | `SharePointListOptions.cs` (`CertificatePath`/`CertificateBase64`/`CertificatePassword`), `SharePointListOptionsValidator.cs` (mutual exclusion), `GraphAccessTokenProvider.cs` (`ParsePemCertificate`), `ExpirationMonitor.cs` (PEM expiry), `GraphListClientFactory.cs` | `PemCertificateTests.cs` — base64 accepted as single credential mode, path rejected when base64 set, expiry monitor covers PEM |
+| R6 | Query options on GetItemsAsync | done | `GraphItemQueryOptions.cs` (new), `IGraphListClient.cs`, `GraphSharePointListClient.cs` (`BuildQuery`), `ConfiguredSharePointListRepository.cs` | `GraphQueryOptionsTests.cs` — $top/$select/$orderby/$filter emitted, fields/ prefix idempotent |
+| R7 | External token credential seam | done | `ExternalGraphAccessTokenProvider.cs` (new), `GraphAccessTokenProviderFactory.cs`, `DependencyInjection.cs` (`UseExternalGraphAccessTokenProvider`), `SharePointListOptions.cs` (`TokensSuppliedExternally`), `SharePointListOptionsValidator.cs` (waiver) | `ExternalTokenSeamTests.cs` — bridge delegates, validator accepts without emptying required fields |
+
+## Close-out
+
+- Build green; full suite 98/98 passing (57 pre-existing + 41 new).
+- GLOSSARY.md extended with the seven helpdesk terms; README.md gained a
+  "Helpdesk integration (ADR-0009)" section.
+- ADR-0009 written (next free number after ADR-0008).
+- PR against main: see pipeline record; not merged (coordinator/user review).

@@ -5,6 +5,13 @@ public enum ProvisioningExecutionMode
     ValidateOnly,
     ApplyNonBreaking,
     ApplyAllAllowed,
+
+    /// <summary>
+    /// Applies every allowed operation except column deletion: <c>DeleteColumn</c>
+    /// operations are skipped (with a warning) and never executed, so reconciliation
+    /// honours a no-delete rule while still reporting the drift (ADR-0009).
+    /// </summary>
+    ReconcileNoDelete,
 }
 
 public enum SharePointColumnType
@@ -71,7 +78,8 @@ public sealed record ExistingColumnSchema(
     string? LookupListId = null,
     string? LookupFieldInternalName = null,
     string? IndexPolicy = null,
-    string? ContentTypeId = null);
+    string? ContentTypeId = null,
+    IReadOnlyList<string>? Choices = null);
 
 public sealed record ExistingListSchema(
     string ListName,

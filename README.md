@@ -11,6 +11,9 @@ Graph-backed building blocks for SharePoint Online list applications on .NET 10.
 - Bidirectional sync orchestration with diff reporting and pluggable conflict resolution
 - Entra configuration checks plus secret/certificate expiry monitoring
 - Advisory index recommendations based on model metadata and query observations
+- Helpdesk integration (ADR-0009): no-delete schema reconciliation, choice-drift detection,
+  point reads with ETag optimistic concurrency, selective field updates, PEM certificate
+  credentials, OData query options on item listing, and an external-token credential seam
 
 ## Getting started
 
@@ -115,6 +118,39 @@ public sealed class CustomerListItem
     [SharePointField("Title", IsSortable = true)]
     public string Name { get; set; } = string.Empty;
 }
+```
+
+## Helpdesk integration (ADR-0009)
+
+The framework supports helpdesk-style ticket/message workloads through seven capabilities (ADR-0009):
+
+**No-delete reconciliation.** Schema reconciliation can run in `ProvisioningExecutionMode.ReconcileNoDelete`: every allowed operation is applied except `DeleteColumn`, which is reported as Skipped while the drift stays visible in the plan. This serves the helpdesk no-delete rule without weakening the diff engine.
+
+**Choice-drift detection.** `ExistingColumnSchema` now carries the live column's choices (`choiceChoices`), and `SchemaDiffEngine` reports choice drift as a non-breaking `UpdateColumn` with `choices.from`/`choices.to`/`choices.added`/`choices.removed` details.
+
+**Point reads with optimistic concurrency.** `IGraphListClient.GetItemAsync(itemId)` returns a single item with its ETag. Saving the item back sends `If-Match`, so a concurrent modification is rejected (412) instead of clobbered.
+
+**Selective field updates.** `SharePointEntityMapper.ToDocument(record, changedFields)` writes only the columns the caller changed, so untouched columns are never overwritten.
+
+**PEM certificate credentials.** `CertificatePath` / `CertificateBase64` (base64 preferred, mutually exclusive) with optional `CertificatePassword` replace X509Store thumbprints for Flex Consumption SKU and Key Vault export paths. Expiry monitoring covers PEM certificates too.
+
+**Query options on listing.** `GetItemsAsync(GraphItemQueryOptions)` applies `$top`, `$select`, `$orderby` and `$filter` for paging and projection in ticket/message listings.
+
+**External-token credential seam.** Set `TokensSuppliedExternally = true` and register `services.UseExternalGraphAccessTokenProvider(factory)` to bridge tokens supplied by the host application (W-041 pattern). The validator waives the credential-source requirement but still requires resource fields (`SiteId`, `ListId`).
+
+```csharp
+// External-token mode (host supplies tokens, e.g. via a managed identity bridge)
+services.AddJamLabsSharePointLists(builder =>
+{
+    builder.AddOrganization("org-a", options =>
+    {
+        options.SiteId = "<site-id>";
+        options.ListId = "<list-id>";
+        options.TokensSuppliedExternally = true;
+    }, isDefault: true);
+});
+
+services.UseExternalGraphAccessTokenProvider(orgKey => new MyTokenProvider(orgKey));
 ```
 
 ## Sync orchestration

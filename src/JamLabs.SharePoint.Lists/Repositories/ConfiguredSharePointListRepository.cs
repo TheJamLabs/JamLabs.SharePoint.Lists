@@ -37,10 +37,17 @@ public sealed class ConfiguredSharePointListRepository<T> : ISyncEndpoint<T>
 
     public async Task<IReadOnlyList<T>> GetAllAsync(CancellationToken cancellationToken)
     {
+        return await GetAllAsync(query: null, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<T>> GetAllAsync(GraphItemQueryOptions? query, CancellationToken cancellationToken)
+    {
         var start = Stopwatch.GetTimestamp();
         try
         {
-            var documents = await _graphListClient.GetItemsAsync(cancellationToken).ConfigureAwait(false);
+            var documents = query is null
+                ? await _graphListClient.GetItemsAsync(cancellationToken).ConfigureAwait(false)
+                : await _graphListClient.GetItemsAsync(query, cancellationToken).ConfigureAwait(false);
             var items = documents.Select(_mapper.FromDocument<T>).ToArray();
             _logger.LogDebug(
                 "Loaded {Count} SharePoint list item(s) for {ModelType} in organization {OrganizationKey}.",
@@ -69,12 +76,61 @@ public sealed class ConfiguredSharePointListRepository<T> : ISyncEndpoint<T>
         }
     }
 
-    public async Task<T> UpsertAsync(T item, CancellationToken cancellationToken)
+    public async Task<T> GetItemAsync(string itemId, CancellationToken cancellationToken)
     {
         var start = Stopwatch.GetTimestamp();
         try
         {
-            var document = _mapper.ToDocument(item);
+            var document = await _graphListClient.GetItemAsync(itemId, cancellationToken).ConfigureAwait(false);
+            var item = _mapper.FromDocument<T>(document);
+            _logger.LogDebug(
+                "Loaded SharePoint list item {ItemId} for {ModelType} in organization {OrganizationKey}.",
+                itemId,
+                typeof(T).Name,
+                OrganizationKey);
+            await EmitDiagnosticsAsync(
+                "repository.get-item",
+                DiagnosticsSeverity.Info,
+                $"Loaded item '{itemId}'.",
+                null,
+                Stopwatch.GetElapsedTime(start),
+                cancellationToken).ConfigureAwait(false);
+            return item;
+        }
+        catch (HttpRequestException ex)
+        {
+            await EmitDiagnosticsAsync(
+                "repository.get-item",
+                DiagnosticsSeverity.Error,
+                ex.Message,
+                FrameworkErrorClassifier.Classify(ex),
+                Stopwatch.GetElapsedTime(start),
+                cancellationToken).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    public async Task<T> UpsertAsync(T item, CancellationToken cancellationToken)
+    {
+        return await UpsertAsync(item, changedFieldNames: null, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<T> UpsertAsync(T item, IReadOnlyCollection<string>? changedFieldNames, CancellationToken cancellationToken)
+    {
+        return await UpsertCoreAsync(item, changedFieldNames, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<T> UpsertCoreAsync(
+        T item,
+        IReadOnlyCollection<string>? changedFieldNames,
+        CancellationToken cancellationToken)
+    {
+        var start = Stopwatch.GetTimestamp();
+        try
+        {
+            var document = changedFieldNames is null
+                ? _mapper.ToDocument(item)
+                : _mapper.ToDocument(item, changedFieldNames);
             var stored = await _graphListClient.UpsertAsync(document, cancellationToken).ConfigureAwait(false);
             _logger.LogDebug(
                 "Upserted SharePoint list item for {ModelType} in organization {OrganizationKey}.",

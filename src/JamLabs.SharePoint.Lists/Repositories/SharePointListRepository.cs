@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using JamLabs.SharePoint.Lists.Graph;
 using JamLabs.SharePoint.Lists.Options;
 using JamLabs.SharePoint.Lists.Sync;
 
@@ -30,9 +31,24 @@ public class SharePointListRepository<T> : ISyncEndpoint<T>
         return await _innerRepository.GetAllAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<T>> GetAllAsync(GraphItemQueryOptions query, CancellationToken cancellationToken)
+    {
+        return await _innerRepository.GetAllAsync(query, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<T> GetItemAsync(string itemId, CancellationToken cancellationToken)
+    {
+        return await _innerRepository.GetItemAsync(itemId, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<T> UpsertAsync(T item, CancellationToken cancellationToken)
     {
         return await _innerRepository.UpsertAsync(item, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<T> UpsertAsync(T item, IReadOnlyCollection<string> changedFieldNames, CancellationToken cancellationToken)
+    {
+        return await _innerRepository.UpsertAsync(item, changedFieldNames, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteAsync(T item, CancellationToken cancellationToken)

@@ -442,6 +442,7 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             var lookupField = TryGetNestedString(column, "lookup", "columnName");
             var indexPolicy = TryGetString(column, "indexPolicy");
             var contentTypeId = TryGetFirstContentTypeId(column);
+            var choices = type == SharePointColumnType.Choice ? TryGetChoices(column) : null;
 
             results.Add(new ExistingColumnSchema(
                 internalName,
@@ -454,7 +455,8 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
                 lookupListId,
                 lookupField,
                 indexPolicy,
-                contentTypeId));
+                contentTypeId,
+                choices));
         }
 
         return results;
@@ -595,6 +597,19 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             payload["defaultValue"] = string.IsNullOrWhiteSpace(defaultTo)
                 ? null
                 : new Dictionary<string, object?> { ["value"] = defaultTo };
+        }
+
+        if (operation.Details.TryGetValue("choices.to", out var choicesTo) &&
+            ParseColumnType(operation.Details, "columnType") == SharePointColumnType.Choice)
+        {
+            // Choice drift repair (ADR-0009): PATCH the declared choice set. SharePoint
+            // keeps existing item values, so this is a non-breaking update.
+            payload["choice"] = new Dictionary<string, object?>
+            {
+                ["choices"] = string.IsNullOrEmpty(choicesTo)
+                    ? Array.Empty<string>()
+                    : choicesTo.Split('\u001F', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+            };
         }
 
         return payload;
@@ -765,6 +780,23 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
         }
 
         return null;
+    }
+
+    private static IReadOnlyList<string>? TryGetChoices(JsonElement column)
+    {
+        if (!column.TryGetProperty("choice", out var choice) || choice.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        if (!choice.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        return choices.EnumerateArray()
+            .Select(item => item.ValueKind == JsonValueKind.String ? item.GetString() ?? string.Empty : item.GetRawText())
+            .ToArray();
     }
 
     private static string BuildListCacheKey(string organizationKey, string listName) =>

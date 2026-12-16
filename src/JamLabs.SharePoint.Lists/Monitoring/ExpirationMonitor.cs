@@ -55,6 +55,36 @@ public sealed class ExpirationMonitor
             AddExpiryAlert(alerts, current, options.ClientSecretExpiresOn.Value, options.ExpirationWarningDays, "client-secret", "Client secret");
         }
 
+        // PEM certificate (ADR-0009, R5): base64 preferred over path; parse failures are
+        // reported as alerts, never crash the monitoring pass.
+        if (!string.IsNullOrWhiteSpace(options.CertificateBase64) || !string.IsNullOrWhiteSpace(options.CertificatePath))
+        {
+            try
+            {
+                var certificate = LoadPemCertificate(options);
+                if (certificate is null)
+                {
+                    alerts.Add(new ExpirationAlert(
+                        ExpirationAlertSeverity.Error,
+                        "certificate-pem-unreadable",
+                        "The configured PEM certificate could not be loaded.",
+                        null));
+                }
+                else
+                {
+                    AddExpiryAlert(alerts, current, certificate.NotAfter, options.ExpirationWarningDays, "certificate-pem", "PEM client certificate");
+                }
+            }
+            catch (Exception ex)
+            {
+                alerts.Add(new ExpirationAlert(
+                    ExpirationAlertSeverity.Error,
+                    "certificate-pem-unreadable",
+                    $"The configured PEM certificate could not be parsed: {ex.Message}",
+                    null));
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(options.CertificateThumbprint))
         {
             try
@@ -124,5 +154,31 @@ public sealed class ExpirationMonitor
         store.Open(OpenFlags.ReadOnly);
         var certificates = store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, validOnly: false);
         return certificates.Count == 0 ? null : certificates[0];
+    }
+
+    private static X509Certificate2? LoadPemCertificate(SharePointListOptions options)
+    {
+        if (!string.IsNullOrWhiteSpace(options.CertificateBase64))
+        {
+            var pemText = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(options.CertificateBase64));
+            return string.IsNullOrWhiteSpace(options.CertificatePassword)
+                ? X509Certificate2.CreateFromPem(pemText)
+                : X509Certificate2.CreateFromEncryptedPem(pemText, options.CertificatePassword, options.CertificatePassword);
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.CertificatePath))
+        {
+            if (!File.Exists(options.CertificatePath))
+            {
+                return null;
+            }
+
+            var pemText = File.ReadAllText(options.CertificatePath);
+            return string.IsNullOrWhiteSpace(options.CertificatePassword)
+                ? X509Certificate2.CreateFromPem(pemText)
+                : X509Certificate2.CreateFromEncryptedPem(pemText, options.CertificatePassword, options.CertificatePassword);
+        }
+
+        return null;
     }
 }
