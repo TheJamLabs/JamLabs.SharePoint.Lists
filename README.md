@@ -294,7 +294,9 @@ blocked unless explicitly approved — recorded in
   ([ADR-0005](docs/adr/ADR-0005-car-daily-assurance.md)):
   `.github/workflows/assurance-daily.yml` runs scanners daily (04:04 UTC),
   writes a dated record under `.agents/car/`, verifies it independently and
-  commits it back. Findings never fail the job; an inadmissible CAR does.
+  uploads it as a workflow run artifact (`car-record-<run_id>-attempt-<run_number>`,
+  30-day retention). The record is not committed to main (ADR-0005
+  Amendment 1). Findings never fail the job; an inadmissible CAR does.
 - **Publishing** ([ADR-0008](docs/adr/ADR-0008-nuget-publishing-pipeline.md)):
   `.github/workflows/publish.yml` is prepared but **not activated** — it is
   inert until a maintainer sets the repository variable

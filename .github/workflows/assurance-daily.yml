@@ -3,8 +3,11 @@
 # One daily run per project repository. Installs the scanners on this
 # runner, executes them via scripts/car-scan.py (or openhands/car/car-scan.py
 # vendored into this repo), writes the Continuous Assurance Record under
-# .agents/car/, verifies it with openhands/car/verifier.py, and commits the
-# record back so humans and the openhands `assurance` stage can read it.
+# .agents/car/, verifies it with openhands/car/verifier.py, and uploads the
+# record as a workflow run artifact (ADR-0005 amendment 2026-12-16: the
+# record is NOT committed to main — the protected-branch hook rejects both
+# git push and Contents-API writes by the token actor, and a ruleset bypass
+# is unavailable on a personal repository).
 #
 # Install into a project:
 #   copy from the openhands repo: openhands/car/templates/github-actions-daily.yml
@@ -26,7 +29,7 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: write   # commit the CAR record back to .agents/car/
+  contents: read    # the CAR record is a run artifact, not committed (ADR-0005)
   id-token: write
 
 concurrency:
@@ -83,43 +86,11 @@ jobs:
             --repo-root "$GITHUB_WORKSPACE" \
             --json
 
-      # main requires the "build" status check, so a direct git push from
-      # this job is rejected (GH006: the push itself has no build run).
-      # Commit through the Contents API instead: with enforce_admins off,
-      # the GITHUB_TOKEN actor's API commits are accepted on the protected
-      # branch, and the record lands without a second pipeline run.
-      - name: Commit CAR record back
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          # Enumerate individual files (git status reports untracked
-          # directories as ".agents/car/" — the Contents API rejects a
-          # path ending in a slash, HTTP 422).
-          FILES=$(git ls-files --others --modified -- .agents/car)
-          if [ -z "$FILES" ]; then
-            echo "no CAR changes to commit"
-            exit 0
-          fi
-          # Add or update each changed file under .agents/car
-          while IFS= read -r FILE; do
-            [ -f "$FILE" ] || continue
-            CONTENT_B64=$(base64 < "$FILE" | tr -d '\n')
-            EXISTING_SHA=$(gh api "repos/$REPO/contents/$FILE?ref=main" --jq '.sha' 2>/dev/null || true)
-            if [ -n "$EXISTING_SHA" ]; then
-              gh api -X PUT "repos/$REPO/contents/$FILE" \
-                -f message="assurance: daily CAR $(date -u +%F)" \
-                -f content="$CONTENT_B64" -f branch=main -f sha="$EXISTING_SHA" > /dev/null
-            else
-              gh api -X PUT "repos/$REPO/contents/$FILE" \
-                -f message="assurance: daily CAR $(date -u +%F)" \
-                -f content="$CONTENT_B64" -f branch=main > /dev/null
-            fi
-            echo "committed $FILE"
-          done <<< "$FILES"
-
+      # The CAR record is retained as a workflow run artifact, not
+      # committed to main (ADR-0005 amendment 2026-12-16). The name
+      # carries run id + attempt number so records are unambiguous.
       - uses: actions/upload-artifact@v4
         with:
-          name: car-${{ github.run_id }}
+          name: car-record-${{ github.run_id }}-attempt-${{ github.run_number }}
           path: .agents/car
           retention-days: 30
