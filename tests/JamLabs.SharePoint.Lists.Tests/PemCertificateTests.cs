@@ -125,7 +125,7 @@ public sealed class PemCertificateTests : IDisposable
     }
 
     [Fact]
-    public void GraphAccessTokenProvider_parses_base64_pem_certificate()
+    public async Task GraphAccessTokenProvider_parses_base64_pem_certificate()
     {
         var pem = CreateSelfSignedPem();
         var options = new SharePointListOptions
@@ -141,7 +141,7 @@ public sealed class PemCertificateTests : IDisposable
 
         // Token acquisition will fail (no real tenant), but credential construction must
         // not throw: the PEM parsed successfully.
-        var ex = Record.ExceptionAsync(() => provider.GetAccessTokenAsync(CancellationToken.None)).GetAwaiter().GetResult();
+        var ex = await Record.ExceptionAsync(() => provider.GetAccessTokenAsync(CancellationToken.None));
         Assert.NotNull(ex);
         Assert.IsNotType<InvalidOperationException>(ex);
     }

@@ -38,7 +38,7 @@ public sealed class GraphSharePointListClient : IGraphListClient
     }
 
     public async Task<IReadOnlyList<SharePointListItemDocument>> GetItemsAsync(
-        GraphItemQueryOptions query,
+        GraphItemQueryOptions? query,
         CancellationToken cancellationToken)
     {
         var items = new List<SharePointListItemDocument>();

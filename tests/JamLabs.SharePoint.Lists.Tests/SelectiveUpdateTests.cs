@@ -39,7 +39,7 @@ public sealed class SelectiveUpdateTests
         var document = mapper.ToDocument(record, new[] { "title" });
 
         Assert.True(document.Fields.ContainsKey("Title"));
-        Assert.Equal(1, document.Fields.Count);
+        Assert.Single(document.Fields);
     }
 
     [Fact]

@@ -2,7 +2,6 @@ using Microsoft.Extensions.DependencyInjection;
 using JamLabs.SharePoint.Lists.Graph;
 using JamLabs.SharePoint.Lists.Options;
 using JamLabs.SharePoint.Lists.Repositories;
-using JamLabs.SharePoint.Lists.Options;
 
 namespace JamLabs.SharePoint.Lists.Tests;
 

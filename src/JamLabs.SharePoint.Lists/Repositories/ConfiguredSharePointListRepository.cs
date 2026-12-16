@@ -40,7 +40,7 @@ public sealed class ConfiguredSharePointListRepository<T> : ISyncEndpoint<T>
         return await GetAllAsync(query: null, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<T>> GetAllAsync(GraphItemQueryOptions query, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<T>> GetAllAsync(GraphItemQueryOptions? query, CancellationToken cancellationToken)
     {
         var start = Stopwatch.GetTimestamp();
         try
@@ -115,7 +115,7 @@ public sealed class ConfiguredSharePointListRepository<T> : ISyncEndpoint<T>
         return await UpsertAsync(item, changedFieldNames: null, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<T> UpsertAsync(T item, IReadOnlyCollection<string> changedFieldNames, CancellationToken cancellationToken)
+    public async Task<T> UpsertAsync(T item, IReadOnlyCollection<string>? changedFieldNames, CancellationToken cancellationToken)
     {
         return await UpsertCoreAsync(item, changedFieldNames, cancellationToken).ConfigureAwait(false);
     }
