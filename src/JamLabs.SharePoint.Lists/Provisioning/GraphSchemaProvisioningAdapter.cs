@@ -15,16 +15,33 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
     private readonly ISharePointConfigurationRegistry _configurationRegistry;
     private readonly IGraphAccessTokenProviderFactory _tokenProviderFactory;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly HttpMessageHandler? _handlerOverride;
     private readonly ConcurrentDictionary<string, string> _listIdCache = new(StringComparer.OrdinalIgnoreCase);
 
     public GraphSchemaProvisioningAdapter(
         ISharePointConfigurationRegistry configurationRegistry,
         IGraphAccessTokenProviderFactory tokenProviderFactory,
         IHttpClientFactory httpClientFactory)
+        : this(configurationRegistry, tokenProviderFactory, httpClientFactory, handlerOverride: null)
+    {
+    }
+
+    /// <summary>
+    /// Test seam (W-044, mirrors the §c2 gap-9 seam on <c>GraphSharePointListClient</c>): when
+    /// <paramref name="handlerOverride"/> is supplied, every Graph call the adapter makes goes through that
+    /// <see cref="HttpMessageHandler"/> instead of the registered named HttpClient, so tests can stand a fake
+    /// handler in for the wire without reworking the resilience registration.
+    /// </summary>
+    public GraphSchemaProvisioningAdapter(
+        ISharePointConfigurationRegistry configurationRegistry,
+        IGraphAccessTokenProviderFactory tokenProviderFactory,
+        IHttpClientFactory httpClientFactory,
+        HttpMessageHandler? handlerOverride)
     {
         _configurationRegistry = configurationRegistry;
         _tokenProviderFactory = tokenProviderFactory;
         _httpClientFactory = httpClientFactory;
+        _handlerOverride = handlerOverride;
     }
 
     private static bool? TryGetNestedBoolean(JsonElement element, string objectProperty, string nestedProperty)
@@ -502,6 +519,16 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             return SharePointColumnType.Choice;
         }
 
+        // The live Graph fields API (GET .../fields, W-044) does not echo the nested choice object on a
+        // read; it carries the choice set as a sibling "choiceChoices" array instead. Treat a non-empty
+        // choiceChoices array as a choice column so the read side sees the live shape, not just the fixture.
+        if (column.TryGetProperty("choiceChoices", out var liveChoices) &&
+            liveChoices.ValueKind == JsonValueKind.Array &&
+            liveChoices.GetArrayLength() > 0)
+        {
+            return SharePointColumnType.Choice;
+        }
+
         if (HasObjectProperty(column, "number"))
         {
             return SharePointColumnType.Number;
@@ -834,22 +861,38 @@ public sealed class GraphSchemaProvisioningAdapter : ISchemaInventoryProvider, I
             request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
         }
 
-        var httpClient = _httpClientFactory.CreateClient("JamLabs.SharePoint.Lists.Graph");
-        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        var payload = response.Content is null
-            ? string.Empty
-            : await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var correlationId = TryGetCorrelationId(response);
-
-        if (!response.IsSuccessStatusCode)
+        // The handler seam (W-044) stands an injected HttpMessageHandler in for the named client's wire.
+        // The named client is pooled by IHttpClientFactory and must NOT be disposed; the seam client is a
+        // throwaway wrapper around the injected handler (disposeHandler: false keeps the handler alive for
+        // the adapter's lifetime, mirroring GraphSharePointListClient).
+        var httpClient = _handlerOverride is not null
+            ? new HttpClient(_handlerOverride, disposeHandler: false)
+            : _httpClientFactory.CreateClient("JamLabs.SharePoint.Lists.Graph");
+        try
         {
-            throw new HttpRequestException(
-                $"Graph request failed with {(int)response.StatusCode} ({response.ReasonPhrase}). Payload: {payload}",
-                null,
-                response.StatusCode);
-        }
+            using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            var payload = response.Content is null
+                ? string.Empty
+                : await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var correlationId = TryGetCorrelationId(response);
 
-        return (payload, correlationId);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new HttpRequestException(
+                    $"Graph request failed with {(int)response.StatusCode} ({response.ReasonPhrase}). Payload: {payload}",
+                    null,
+                    response.StatusCode);
+            }
+
+            return (payload, correlationId);
+        }
+        finally
+        {
+            if (_handlerOverride is not null)
+            {
+                httpClient.Dispose();
+            }
+        }
     }
 
     private static Uri BuildRequestUri(string baseUrl, string requestUri)
