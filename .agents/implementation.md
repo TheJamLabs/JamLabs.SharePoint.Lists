@@ -212,3 +212,21 @@ without a second pipeline run and without weakening protection.
 
 Note: main has since moved (5bb5f91, helpdesk R1–R7, PR #61); this
 branch is based on that state. No protection settings changed.
+
+---
+
+# Implementation — CAR commit file-enumeration fix (branch car-commit-path-fix)
+
+Run 49747701274 (first run of the Contents-API commit step, PR #62):
+installs, scan and verify all pass; the commit step failed with
+`gh: path cannot end with a slash (HTTP 422)`.
+
+Root cause: `git status --porcelain -- .agents/car` reports a wholly
+untracked directory as `?? .agents/car/` (directory-level, trailing
+slash), and the Contents API rejects paths ending in `/`. Verified
+locally: status gives `.agents/car/`; `git ls-files --others --modified
+-- .agents/car` lists the individual files.
+
+Fix: enumerate with `git ls-files --others --modified -- .agents/car`
+and skip non-files. Verified locally against a simulated untracked
+`.agents/car/` tree. No protection settings changed.

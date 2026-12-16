@@ -93,12 +93,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          if [ -z "$(git status --porcelain -- .agents/car)" ]; then
+          # Enumerate individual files (git status reports untracked
+          # directories as ".agents/car/" — the Contents API rejects a
+          # path ending in a slash, HTTP 422).
+          FILES=$(git ls-files --others --modified -- .agents/car)
+          if [ -z "$FILES" ]; then
             echo "no CAR changes to commit"
             exit 0
           fi
           # Add or update each changed file under .agents/car
-          while IFS= read -r -d '' FILE; do
+          while IFS= read -r FILE; do
+            [ -f "$FILE" ] || continue
             CONTENT_B64=$(base64 < "$FILE" | tr -d '\n')
             EXISTING_SHA=$(gh api "repos/$REPO/contents/$FILE?ref=main" --jq '.sha' 2>/dev/null || true)
             if [ -n "$EXISTING_SHA" ]; then
@@ -111,7 +116,7 @@ jobs:
                 -f content="$CONTENT_B64" -f branch=main > /dev/null
             fi
             echo "committed $FILE"
-          done < <(git status --porcelain -- .agents/car | awk '{print $2}' | tr '\n' '\0')
+          done <<< "$FILES"
 
       - uses: actions/upload-artifact@v4
         with:
