@@ -39,7 +39,8 @@ public sealed record GraphItemQueryOptions(
     bool FollowAllPages = true,
     string? Expand = null,
     bool ExpandFields = true,
-    bool SendPreferPaginate = true)
+    bool SendPreferPaginate = true,
+    bool FollowCursor = false)
 {
     /// <summary>The framework's <c>$top</c> ceiling (Helpdesk §c2 parity: 1..200).</summary>
     public const int MaxTop = 200;

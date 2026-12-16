@@ -37,5 +37,18 @@ public interface IGraphListClient
         CancellationToken cancellationToken,
         string? listIdOverride = null);
 
+    /// <summary>
+    /// One PATCH of an item's fields under an optional If-Match guard, returning the response's own
+    /// ETag (Graph returns the item's new eTag on update). Wire errors surface as the framework's
+    /// typed exceptions: 404 → <see cref="GraphItemNotFoundException"/>, 412 →
+    /// <see cref="GraphConflictException"/>, 429 → <see cref="GraphThrottledException"/>.
+    /// </summary>
+    Task<GraphPatchResult> PatchItemAsync(
+        string itemId,
+        string? etag,
+        IReadOnlyDictionary<string, object?> fields,
+        CancellationToken cancellationToken,
+        string? listIdOverride = null);
+
     Task DeleteAsync(string itemId, CancellationToken cancellationToken);
 }

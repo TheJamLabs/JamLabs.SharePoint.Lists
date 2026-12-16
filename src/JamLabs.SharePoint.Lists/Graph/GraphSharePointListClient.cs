@@ -85,6 +85,9 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
         // A continuation token is Graph's @odata.nextLink verbatim: it is honoured as the very
         // first request (a resume), and no query string is re-derived on the resume path.
+        // A continuation token is Graph's @odata.nextLink verbatim: it is honoured as the very first
+        // request (a resume) and on every following hop — an absolute link is never re-based or
+        // re-derived (Helpdesk §c2: "followed verbatim ... not even its site").
         var requestUri = string.IsNullOrWhiteSpace(query.ContinuationToken)
             ? BuildItemsUri(BuildQuery(query), listId)
             : query.ContinuationToken!;
@@ -103,10 +106,14 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
             items.AddRange(envelope.Value.Select(ToDocument));
             nextLink = envelope.NextLink;
-            requestUri = query.FollowAllPages ? nextLink! : string.Empty;
+            // The cursor is followed verbatim only when asked: follow-to-completion (FollowAllPages,
+            // the framework default) or an explicit FollowCursor (Helpdesk §c2: the adapter follows
+            // @odata.nextLink itself, verbatim, until it is absent or its Top has accumulated).
+            var follow = (query?.FollowAllPages ?? false) || (query?.FollowCursor ?? false);
+            requestUri = follow ? nextLink ?? string.Empty : string.Empty;
         }
 
-        return query.FollowAllPages
+        return (query?.FollowAllPages ?? false)
             ? new GraphListPage(items, null)
             : new GraphListPage(items, string.IsNullOrWhiteSpace(nextLink) ? null : nextLink);
     }
@@ -175,9 +182,11 @@ public sealed class GraphSharePointListClient : IGraphListClient
             updatePayload,
             etag: item.ETag).ConfigureAwait(false);
 
+        string? storedETag;
         try
         {
-            await SendAndReadAsync(patchRequest, "graph.list.update-item", cancellationToken).ConfigureAwait(false);
+            var patchBody = await SendAndReadAsync(patchRequest, "graph.list.update-item", cancellationToken).ConfigureAwait(false);
+            storedETag = ETagOf(patchBody);
         }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
@@ -201,16 +210,82 @@ public sealed class GraphSharePointListClient : IGraphListClient
             };
         }
 
-        using var fetchRequest = await CreateRequestAsync(
-            HttpMethod.Get,
-            BuildItemUri(item.ItemId, "?$expand=fields", listId),
-            cancellationToken,
-            preferPaginate: false).ConfigureAwait(false);
+        // The stored eTag is the PATCH response's own (Graph returns the item's new eTag on update);
+        // no re-fetch — one request per write, which is what the consumer's wire contract expects.
+        return new SharePointListItemDocument(item.ItemId, storedETag, null, item.Fields);
+    }
 
-        var fetchBody = await SendAndReadAsync(fetchRequest, "graph.list.fetch-item", cancellationToken).ConfigureAwait(false);
-        var fetched = JsonSerializer.Deserialize<GraphItemDto>(fetchBody, SerializerOptions)
-            ?? throw new InvalidOperationException("Graph fetch response did not include an item payload.");
-        return ToDocument(fetched);
+    public async Task<GraphPatchResult> PatchItemAsync(
+        string itemId,
+        string? etag,
+        IReadOnlyDictionary<string, object?> fields,
+        CancellationToken cancellationToken,
+        string? listIdOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            throw new ArgumentException("Item id is required.", nameof(itemId));
+        }
+
+        ArgumentNullException.ThrowIfNull(fields);
+        var listId = string.IsNullOrWhiteSpace(listIdOverride) ? _options.ListId : listIdOverride;
+        var updatePayload = JsonSerializer.Serialize(new GraphCreateItemRequest(fields), SerializerOptions);
+        // The PATCH target is the item address (/items/{id}) — the Helpdesk §c2 wire shape — with the
+        // fields wrapped in a "fields" object, which is what Graph accepts at that address.
+        using var patchRequest = await CreateRequestAsync(
+            HttpMethod.Patch,
+            BuildItemUri(itemId, null, listId),
+            cancellationToken,
+            updatePayload,
+            etag: etag).ConfigureAwait(false);
+
+        string? storedETag;
+        try
+        {
+            // Graph returns the item's new eTag on update — in the response's ETag header (the wire
+            // contract the consumer pins) and, sometimes, in the body. The header wins.
+            var patchBody = await SendAndReadAsync(patchRequest, "graph.list.patch-item", cancellationToken).ConfigureAwait(false);
+            storedETag = ETagOf(patchBody) ?? LastResponseETag;
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            throw new GraphItemNotFoundException(
+                $"SharePoint list item '{itemId}' was not found.",
+                itemId,
+                ex);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
+        {
+            throw ex switch
+            {
+                GraphConflictException conflict when conflict.ItemId is null =>
+                    new GraphConflictException(conflict.Message, itemId, conflict.StoredETag, conflict),
+                _ => ex,
+            };
+        }
+
+        return new GraphPatchResult(storedETag);
+    }
+
+    /// <summary>The eTag of a Graph item payload, when it carries one ('eTag' or 'etag'). An empty
+    /// body (Graph's 204-style update responses) carries no eTag.</summary>
+    private static string? ETagOf(string payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload))
+        {
+            return null;
+        }
+
+        using var doc = System.Text.Json.JsonDocument.Parse(payload);
+        if (doc.RootElement.TryGetProperty("eTag", out var eTag) && eTag.ValueKind == System.Text.Json.JsonValueKind.String)
+        {
+            return eTag.GetString();
+        }
+        if (doc.RootElement.TryGetProperty("etag", out var etag) && etag.ValueKind == System.Text.Json.JsonValueKind.String)
+        {
+            return etag.GetString();
+        }
+        return null;
     }
 
     public async Task DeleteAsync(string itemId, CancellationToken cancellationToken)
@@ -248,8 +323,8 @@ public sealed class GraphSharePointListClient : IGraphListClient
         {
             // If-Match guards PATCH against lost updates when another process writes the same item.
             // The header must be added as a raw value because HttpRequestHeaders.IfMatch is read-only.
-            var etagValue = etag.Trim('"');
-            request.Headers.TryAddWithoutValidation("If-Match", $"\"{etagValue}\"");
+            // The value is sent verbatim (the Helpdesk §c2 wire shape sends the bare eTag).
+            request.Headers.TryAddWithoutValidation("If-Match", etag);
         }
 
         if (content is not null)
@@ -318,6 +393,10 @@ public sealed class GraphSharePointListClient : IGraphListClient
     private static string? StripQuotes(string? tag) =>
         tag is null ? null : (tag.Length >= 2 && tag[0] == '"' && tag[^1] == '"' ? tag[1..^1] : tag);
 
+    // The ETag header of the most recent response (Graph returns the item's new eTag on update).
+    private string? _lastResponseETag;
+    private string? LastResponseETag => _lastResponseETag;
+
     private async Task<string> SendAndReadAsync(
         HttpRequestMessage request,
         string operationName,
@@ -328,6 +407,7 @@ public sealed class GraphSharePointListClient : IGraphListClient
         try
         {
             using var response = await Client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            _lastResponseETag = response.Headers.ETag is { } etag ? StripQuotes(etag.Tag) : null;
             var payload = await EnsureSuccessAndReadAsync(response, cancellationToken).ConfigureAwait(false);
             await _metricsEmitter.EmitGraphRequestAsync(
                 new GraphRequestMetric(
@@ -375,11 +455,11 @@ public sealed class GraphSharePointListClient : IGraphListClient
             parts.Add("$expand=fields");
         }
 
-        if (query.Top is > 0)
+        // §c2 parity (Helpdesk GraphTicketStore): the wire order is $filter, $select, $orderby, $top —
+        // the request-shape suite pins the parameter order, so the builder emits them in that order.
+        if (!string.IsNullOrWhiteSpace(query.Filter))
         {
-            // §c2 parity: $top is clamped to the framework's 1..200 page ceiling, never sent raw.
-            var top = Math.Clamp(query.Top.Value, GraphItemQueryOptions.MinTop, GraphItemQueryOptions.MaxTop);
-            parts.Add($"$top={top}");
+            parts.Add($"$filter={query.Filter}");
         }
 
         if (query.Select is { Count: > 0 })
@@ -401,9 +481,11 @@ public sealed class GraphSharePointListClient : IGraphListClient
             parts.Add($"$orderby={query.OrderBy}");
         }
 
-        if (!string.IsNullOrWhiteSpace(query.Filter))
+        if (query.Top is > 0)
         {
-            parts.Add($"$filter={query.Filter}");
+            // §c2 parity: $top is clamped to the framework's 1..200 page ceiling, never sent raw.
+            var top = Math.Clamp(query.Top.Value, GraphItemQueryOptions.MinTop, GraphItemQueryOptions.MaxTop);
+            parts.Add($"$top={top}");
         }
 
         if (!string.IsNullOrWhiteSpace(query.Expand))
@@ -425,10 +507,45 @@ public sealed class GraphSharePointListClient : IGraphListClient
         var fields = item.Fields?.ToDictionary(
             pair => pair.Key,
             pair => (object?)pair.Value.Clone(),
-            StringComparer.OrdinalIgnoreCase) ?? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            StringComparer.OrdinalIgnoreCase);
 
-        return new SharePointListItemDocument(IdOf(item.Id), item.ETag, item.LastModifiedDateTime, fields);
+        if (fields is null && item.Extra is { Count: > 0 })
+        {
+            // Flat row: the columns sit at the item level beside the reserved keys.
+            fields = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, value) in item.Extra)
+            {
+                if (key.StartsWith('@')
+                    || string.Equals(key, "id", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(key, "eTag", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(key, "etag", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(key, "lastModifiedDateTime", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                fields[key] = ValueOf(value);
+            }
+        }
+
+        return new SharePointListItemDocument(
+            IdOf(item.Id),
+            item.ETag,
+            item.LastModifiedDateTime,
+            fields ?? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase));
     }
+
+    /// <summary>A JsonElement as the plain CLR value a consumer's document carries.</summary>
+    private static object? ValueOf(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.String => element.GetString(),
+        JsonValueKind.Number when element.TryGetInt64(out var l) => l,
+        JsonValueKind.Number => element.GetDouble(),
+        JsonValueKind.True => true,
+        JsonValueKind.False => false,
+        JsonValueKind.Null => null,
+        _ => element.Clone(),
+    };
 
     private static string? IdOf(JsonElement id) => id.ValueKind switch
     {
@@ -442,7 +559,9 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
     private sealed class GraphItemsEnvelope
     {
-        [JsonPropertyName("@odata.nextLink")]
+        // The wire property is '@odata.nextLink'; JsonPropertyName cannot carry the '@' prefix under
+        // the Web defaults' camel-case naming policy, so the explicit contract resolver binds it.
+        [System.Text.Json.Serialization.JsonPropertyName("@odata.nextLink")]
         public string? NextLink { get; init; }
 
         [JsonPropertyName("value")]
@@ -465,5 +584,10 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
         [JsonPropertyName("fields")]
         public Dictionary<string, JsonElement>? Fields { get; init; }
+
+        // A flat row (the Helpdesk §c2 wire contract: a $select of flat columns comes back flat) binds
+        // its columns at the item level; the reserved keys are not columns.
+        [JsonExtensionData]
+        public Dictionary<string, JsonElement>? Extra { get; init; }
     }
 }
