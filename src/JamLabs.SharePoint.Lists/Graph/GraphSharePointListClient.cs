@@ -93,7 +93,8 @@ public sealed class GraphSharePointListClient : IGraphListClient
             using var request = await CreateRequestAsync(
                 HttpMethod.Get,
                 requestUri,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                preferPaginate: query?.SendPreferPaginate ?? true).ConfigureAwait(false);
 
             var payload = await SendAndReadAsync(request, "graph.list.read.page", cancellationToken).ConfigureAwait(false);
             var envelope = JsonSerializer.Deserialize<GraphItemsEnvelope>(payload, SerializerOptions) ?? new GraphItemsEnvelope();
@@ -118,7 +119,8 @@ public sealed class GraphSharePointListClient : IGraphListClient
         using var request = await CreateRequestAsync(
             HttpMethod.Get,
             BuildItemUri(itemId, "?$expand=fields"),
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            preferPaginate: false).ConfigureAwait(false);
 
         try
         {
@@ -183,7 +185,8 @@ public sealed class GraphSharePointListClient : IGraphListClient
         using var fetchRequest = await CreateRequestAsync(
             HttpMethod.Get,
             BuildItemUri(item.ItemId, "?$expand=fields"),
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            preferPaginate: false).ConfigureAwait(false);
 
         var fetchBody = await SendAndReadAsync(fetchRequest, "graph.list.fetch-item", cancellationToken).ConfigureAwait(false);
         var fetched = JsonSerializer.Deserialize<GraphItemDto>(fetchBody, SerializerOptions)
@@ -207,14 +210,15 @@ public sealed class GraphSharePointListClient : IGraphListClient
         string requestUri,
         CancellationToken cancellationToken,
         string? content = null,
-        string? etag = null)
+        string? etag = null,
+        bool preferPaginate = true)
     {
         var request = new HttpRequestMessage(method, BuildRequestUri(requestUri));
         var accessToken = await _accessTokenProvider.GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
-        if (method == HttpMethod.Get)
+        if (preferPaginate && method == HttpMethod.Get)
         {
             // §c2 parity (Helpdesk GraphTicketStore): list reads carry Prefer: paginate so Graph
             // returns @odata.nextLink cursors instead of a single capped page.
@@ -343,7 +347,12 @@ public sealed class GraphSharePointListClient : IGraphListClient
             return "?$expand=fields";
         }
 
-        var parts = new List<string> { "$expand=fields" };
+        var parts = new List<string>();
+
+        if (query.ExpandFields)
+        {
+            parts.Add("$expand=fields");
+        }
 
         if (query.Top is > 0)
         {
@@ -359,9 +368,9 @@ public sealed class GraphSharePointListClient : IGraphListClient
                 query.Select.Select(name =>
                 {
                     var trimmed = name.Trim();
-                    return trimmed.StartsWith("fields/", StringComparison.OrdinalIgnoreCase)
-                        ? trimmed
-                        : $"fields/{trimmed}";
+                    return query.ExpandFields && !trimmed.StartsWith("fields/", StringComparison.OrdinalIgnoreCase)
+                        ? $"fields/{trimmed}"
+                        : trimmed;
                 }));
             parts.Add($"$select={selected}");
         }
@@ -376,7 +385,12 @@ public sealed class GraphSharePointListClient : IGraphListClient
             parts.Add($"$filter={query.Filter}");
         }
 
-        return "?" + string.Join("&", parts);
+        if (!string.IsNullOrWhiteSpace(query.Expand))
+        {
+            parts.Add($"$expand={query.Expand}");
+        }
+
+        return parts.Count > 0 ? "?" + string.Join("&", parts) : null;
     }
 
     private string BuildItemUri(string itemId, string? query = null) =>

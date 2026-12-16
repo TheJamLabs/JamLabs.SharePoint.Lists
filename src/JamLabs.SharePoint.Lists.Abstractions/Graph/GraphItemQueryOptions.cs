@@ -36,13 +36,40 @@ public sealed record GraphItemQueryOptions(
     string? OrderBy = null,
     string? Filter = null,
     string? ContinuationToken = null,
-    bool FollowAllPages = true)
+    bool FollowAllPages = true,
+    string? Expand = null,
+    bool ExpandFields = true,
+    bool SendPreferPaginate = true)
 {
     /// <summary>The framework's <c>$top</c> ceiling (Helpdesk §c2 parity: 1..200).</summary>
     public const int MaxTop = 200;
 
     /// <summary>The framework's <c>$top</c> floor.</summary>
     public const int MinTop = 1;
+
+    /// <summary>
+    /// Builds the options for a byte-faithful §c2 read (Helpdesk parity): no <c>$expand=fields</c>
+    /// (the consumer selects the flat columns itself), the caller's <c>$expand</c> when given, and
+    /// the <c>Prefer: paginate</c> header on reads.
+    /// </summary>
+    public static GraphItemQueryOptions ForWireContract(
+        int? top,
+        IReadOnlyList<string>? select,
+        string? orderBy,
+        string? filter,
+        string? continuationToken = null,
+        bool followAllPages = true,
+        string? expand = null)
+        => new(
+            Top: top,
+            Select: select,
+            OrderBy: orderBy,
+            Filter: filter,
+            ContinuationToken: continuationToken,
+            FollowAllPages: followAllPages,
+            Expand: expand,
+            ExpandFields: false,
+            SendPreferPaginate: true);
 }
 
 /// <summary>
