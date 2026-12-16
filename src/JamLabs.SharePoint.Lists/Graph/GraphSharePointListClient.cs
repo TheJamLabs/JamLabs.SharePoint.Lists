@@ -75,16 +75,18 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
     public async Task<GraphListPage> ReadPageAsync(
         GraphItemQueryOptions query,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? listIdOverride = null)
     {
         ArgumentNullException.ThrowIfNull(query);
+        var listId = string.IsNullOrWhiteSpace(listIdOverride) ? _options.ListId : listIdOverride;
 
         var items = new List<SharePointListItemDocument>();
 
         // A continuation token is Graph's @odata.nextLink verbatim: it is honoured as the very
         // first request (a resume), and no query string is re-derived on the resume path.
         var requestUri = string.IsNullOrWhiteSpace(query.ContinuationToken)
-            ? BuildItemsUri(BuildQuery(query))
+            ? BuildItemsUri(BuildQuery(query), listId)
             : query.ContinuationToken!;
 
         string? nextLink = null;
@@ -109,8 +111,12 @@ public sealed class GraphSharePointListClient : IGraphListClient
             : new GraphListPage(items, string.IsNullOrWhiteSpace(nextLink) ? null : nextLink);
     }
 
-    public async Task<SharePointListItemDocument> GetItemAsync(string itemId, CancellationToken cancellationToken)
+    public async Task<SharePointListItemDocument> GetItemAsync(
+        string itemId,
+        CancellationToken cancellationToken,
+        string? listIdOverride = null)
     {
+        var listId = string.IsNullOrWhiteSpace(listIdOverride) ? _options.ListId : listIdOverride;
         if (string.IsNullOrWhiteSpace(itemId))
         {
             throw new ArgumentException("Item ID is required for point reads.", nameof(itemId));
@@ -118,7 +124,7 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
         using var request = await CreateRequestAsync(
             HttpMethod.Get,
-            BuildItemUri(itemId, "?$expand=fields"),
+            BuildItemUri(itemId, "?$expand=fields", listId),
             cancellationToken,
             preferPaginate: false).ConfigureAwait(false);
 
@@ -138,16 +144,20 @@ public sealed class GraphSharePointListClient : IGraphListClient
         }
     }
 
-    public async Task<SharePointListItemDocument> UpsertAsync(SharePointListItemDocument item, CancellationToken cancellationToken)
+    public async Task<SharePointListItemDocument> UpsertAsync(
+        SharePointListItemDocument item,
+        CancellationToken cancellationToken,
+        string? listIdOverride = null)
     {
         ArgumentNullException.ThrowIfNull(item);
+        var listId = string.IsNullOrWhiteSpace(listIdOverride) ? _options.ListId : listIdOverride;
 
         if (string.IsNullOrWhiteSpace(item.ItemId))
         {
             var createPayload = JsonSerializer.Serialize(new GraphCreateItemRequest(item.Fields), SerializerOptions);
             using var createRequest = await CreateRequestAsync(
                 HttpMethod.Post,
-                BuildItemsUri(),
+                BuildItemsUri(null, listId),
                 cancellationToken,
                 createPayload).ConfigureAwait(false);
 
@@ -160,7 +170,7 @@ public sealed class GraphSharePointListClient : IGraphListClient
         var updatePayload = JsonSerializer.Serialize(item.Fields, SerializerOptions);
         using var patchRequest = await CreateRequestAsync(
             HttpMethod.Patch,
-            BuildItemFieldsUri(item.ItemId),
+            BuildItemFieldsUri(item.ItemId, listId),
             cancellationToken,
             updatePayload,
             etag: item.ETag).ConfigureAwait(false);
@@ -168,6 +178,15 @@ public sealed class GraphSharePointListClient : IGraphListClient
         try
         {
             await SendAndReadAsync(patchRequest, "graph.list.update-item", cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            // The PATCH target does not exist: a typed not-found carrying the item id, so the consumer
+            // can map it to its own not-found semantics (Helpdesk maps it to its per-list message).
+            throw new GraphItemNotFoundException(
+                $"SharePoint list item '{item.ItemId}' was not found.",
+                item.ItemId,
+                ex);
         }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
         {
@@ -184,7 +203,7 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
         using var fetchRequest = await CreateRequestAsync(
             HttpMethod.Get,
-            BuildItemUri(item.ItemId, "?$expand=fields"),
+            BuildItemUri(item.ItemId, "?$expand=fields", listId),
             cancellationToken,
             preferPaginate: false).ConfigureAwait(false);
 
@@ -337,8 +356,10 @@ public sealed class GraphSharePointListClient : IGraphListClient
         }
     }
 
-    private string BuildItemsUri(string? query = null) =>
-        $"sites/{Uri.EscapeDataString(_options.SiteId)}/lists/{Uri.EscapeDataString(_options.ListId)}/items{query}";
+    // The site ref is NOT escaped: Helpdesk §c2 parity — a site ref is a host+path ('tenant.sharepoint.com/sites/Desk'),
+    // and escaping it would percent-encode the slashes Graph rejects. The list id is escaped (it is a single segment).
+    private string BuildItemsUri(string? query = null, string? listId = null) =>
+        $"sites/{_options.SiteId}/lists/{Uri.EscapeDataString(listId ?? _options.ListId)}/items{query}";
 
     private static string? BuildQuery(GraphItemQueryOptions? query)
     {
@@ -393,11 +414,11 @@ public sealed class GraphSharePointListClient : IGraphListClient
         return parts.Count > 0 ? "?" + string.Join("&", parts) : null;
     }
 
-    private string BuildItemUri(string itemId, string? query = null) =>
-        $"sites/{Uri.EscapeDataString(_options.SiteId)}/lists/{Uri.EscapeDataString(_options.ListId)}/items/{Uri.EscapeDataString(itemId)}{query}";
+    private string BuildItemUri(string itemId, string? query = null, string? listId = null) =>
+        $"sites/{_options.SiteId}/lists/{Uri.EscapeDataString(listId ?? _options.ListId)}/items/{Uri.EscapeDataString(itemId)}{query}";
 
-    private string BuildItemFieldsUri(string itemId) =>
-        $"sites/{Uri.EscapeDataString(_options.SiteId)}/lists/{Uri.EscapeDataString(_options.ListId)}/items/{Uri.EscapeDataString(itemId)}/fields";
+    private string BuildItemFieldsUri(string itemId, string? listId = null) =>
+        $"sites/{_options.SiteId}/lists/{Uri.EscapeDataString(listId ?? _options.ListId)}/items/{Uri.EscapeDataString(itemId)}/fields";
 
     private static SharePointListItemDocument ToDocument(GraphItemDto item)
     {
@@ -406,8 +427,15 @@ public sealed class GraphSharePointListClient : IGraphListClient
             pair => (object?)pair.Value.Clone(),
             StringComparer.OrdinalIgnoreCase) ?? new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
 
-        return new SharePointListItemDocument(item.Id, item.ETag, item.LastModifiedDateTime, fields);
+        return new SharePointListItemDocument(IdOf(item.Id), item.ETag, item.LastModifiedDateTime, fields);
     }
+
+    private static string? IdOf(JsonElement id) => id.ValueKind switch
+    {
+        JsonValueKind.String => id.GetString(),
+        JsonValueKind.Number => id.GetInt64().ToString(System.Globalization.CultureInfo.InvariantCulture),
+        _ => null,
+    };
 
     private sealed record GraphCreateItemRequest(
         [property: JsonPropertyName("fields")] IReadOnlyDictionary<string, object?> Fields);
@@ -423,10 +451,13 @@ public sealed class GraphSharePointListClient : IGraphListClient
 
     private sealed class GraphItemDto
     {
+        // Graph's item id is a number on the wire; a fixture or a caller may carry it as a string.
+        // JsonElement accepts both and ToDocument renders it as the document's string id.
         [JsonPropertyName("id")]
-        public string? Id { get; init; }
+        public JsonElement Id { get; init; }
 
-        [JsonPropertyName("eTag")]
+        // Graph's wire casing is 'eTag'; 'etag' is accepted too (case-insensitive match).
+        [JsonPropertyName("etag")]
         public string? ETag { get; init; }
 
         [JsonPropertyName("lastModifiedDateTime")]

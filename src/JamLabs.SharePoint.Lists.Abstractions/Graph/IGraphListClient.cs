@@ -22,11 +22,20 @@ public interface IGraphListClient
     /// returns the page plus the <c>@odata.nextLink</c> verbatim as a resumable cursor; when true,
     /// returns every page and a null cursor.
     /// </summary>
-    Task<GraphListPage> ReadPageAsync(GraphItemQueryOptions query, CancellationToken cancellationToken);
+    Task<GraphListPage> ReadPageAsync(
+        GraphItemQueryOptions query,
+        CancellationToken cancellationToken,
+        string? listIdOverride = null);
 
-    Task<SharePointListItemDocument> GetItemAsync(string itemId, CancellationToken cancellationToken);
+    Task<SharePointListItemDocument> GetItemAsync(
+        string itemId,
+        CancellationToken cancellationToken,
+        string? listIdOverride = null);
 
-    Task<SharePointListItemDocument> UpsertAsync(SharePointListItemDocument item, CancellationToken cancellationToken);
+    Task<SharePointListItemDocument> UpsertAsync(
+        SharePointListItemDocument item,
+        CancellationToken cancellationToken,
+        string? listIdOverride = null);
 
     Task DeleteAsync(string itemId, CancellationToken cancellationToken);
 }
