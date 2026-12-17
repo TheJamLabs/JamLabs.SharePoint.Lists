@@ -94,7 +94,7 @@ public sealed class PermissionValidatorTests
     }
 
     [Fact]
-    public async Task PermissionValidator_apply_mode_attempts_assignment_and_revalidates()
+    public async Task PermissionValidator_apply_mode_reports_manual_assignment_required()
     {
         var registry = TestHelpers.CreateRegistry(builder =>
         {
@@ -109,80 +109,28 @@ public sealed class PermissionValidatorTests
         });
 
         var requestLog = new List<(HttpMethod Method, string Uri)>();
-        var responses = new Queue<HttpStatusCode>(new[]
-        {
-            HttpStatusCode.Forbidden, // initial site probe
-            HttpStatusCode.Forbidden, // initial list probe
-            HttpStatusCode.Created, // site assignment
-            HttpStatusCode.Created, // list assignment
-            HttpStatusCode.OK, // final site probe
-            HttpStatusCode.OK, // final list probe
-        });
         var validator = new GraphPermissionValidator(
             registry,
             new StubTokenFactory(),
             new StubHttpClientFactory(new StubHttpMessageHandler(request =>
             {
                 requestLog.Add((request.Method, request.RequestUri!.AbsolutePath));
-                return new HttpResponseMessage(responses.Dequeue());
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
             })),
             new RecordingDiagnosticsEmitter());
 
         var result = await validator.ValidateAsync("org-a", PermissionValidationMode.ApplyAndValidate, CancellationToken.None);
 
+        // ApplyAndValidate no longer performs assignment — it only validates and reports that assignment is manual.
         Assert.Equal(3, result.Count);
-        Assert.Equal(PermissionStateOutcome.Granted, result[0].Outcome);
-        Assert.Equal(PermissionStateOutcome.Granted, result[1].Outcome);
-        Assert.Equal(PermissionStateOutcome.Granted, result[2].Outcome);
-        Assert.Contains(requestLog, request => request.Method == HttpMethod.Post && request.Uri.EndsWith("/sites/site/permissions", StringComparison.Ordinal));
-        Assert.Contains(requestLog, request => request.Method == HttpMethod.Post && request.Uri.EndsWith("/sites/site/lists/list/permissions", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public async Task PermissionValidator_retries_assignment_with_legacy_payload_when_v2_is_rejected()
-    {
-        var registry = TestHelpers.CreateRegistry(builder =>
-        {
-            builder.AddOrganization("org-a", options =>
-            {
-                options.TenantId = "tenant";
-                options.ClientId = "client";
-                options.SiteId = "site";
-                options.ListId = "list";
-                options.ClientSecret = "secret";
-            }, isDefault: true);
-        });
-
-        var responseCodes = new Queue<HttpStatusCode>(new[]
-        {
-            HttpStatusCode.Forbidden, // initial site probe
-            HttpStatusCode.Forbidden, // initial list probe
-            HttpStatusCode.BadRequest, // site assign v2
-            HttpStatusCode.Created, // site assign legacy
-            HttpStatusCode.BadRequest, // list assign v2
-            HttpStatusCode.Created, // list assign legacy
-            HttpStatusCode.OK, // final site probe
-            HttpStatusCode.OK, // final list probe
-        });
-        var postCount = 0;
-        var validator = new GraphPermissionValidator(
-            registry,
-            new StubTokenFactory(),
-            new StubHttpClientFactory(new StubHttpMessageHandler(request =>
-            {
-                if (request.Method == HttpMethod.Post)
-                {
-                    postCount++;
-                }
-
-                return new HttpResponseMessage(responseCodes.Dequeue());
-            })),
-            new RecordingDiagnosticsEmitter());
-
-        var result = await validator.ValidateAsync("org-a", PermissionValidationMode.ApplyAndValidate, CancellationToken.None);
-
-        Assert.Equal(PermissionStateOutcome.Granted, result[2].Outcome);
-        Assert.Equal(4, postCount);
+        Assert.Equal(PermissionStateOutcome.Missing, result[0].Outcome); // site probe
+        Assert.Equal(PermissionStateOutcome.Missing, result[1].Outcome); // list probe
+        Assert.Equal(PermissionStateOutcome.Partial, result[2].Outcome); // assignment result
+        Assert.Contains("manual", result[2].Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("deployment-runbook", result[2].Message, StringComparison.OrdinalIgnoreCase);
+        
+        // No POST requests should be made — assignment is manual, not automated.
+        Assert.DoesNotContain(requestLog, request => request.Method == HttpMethod.Post);
     }
 
     [Fact]

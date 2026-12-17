@@ -1,8 +1,6 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Text;
-using System.Text.Json;
 using Azure.Identity;
 using JamLabs.SharePoint.Lists.Diagnostics;
 using JamLabs.SharePoint.Lists.Graph;
@@ -129,38 +127,17 @@ public sealed class GraphPermissionValidator : IPermissionValidator, IAggregateP
         var list = await ProbeListAsync(organizationKey, options, token, cancellationToken).ConfigureAwait(false);
         var results = new List<PermissionStateResult> { site, list };
 
+        // NOTE: Sites.Selected permissions are assigned manually via SharePoint UI or PnP PowerShell,
+        // NOT via the Graph API. The ApplyAndValidate mode is deprecated and no longer performs assignment.
+        // See docs/deployment-runbook.md step 1b for the correct manual assignment process.
         if (mode == PermissionValidationMode.ApplyAndValidate)
         {
-            var assignmentOutcomes = new List<PermissionStateResult>();
-            if (site.Outcome == PermissionStateOutcome.Missing)
-            {
-                assignmentOutcomes.Add(await ApplyAssignmentAsync(
-                    organizationKey,
-                    options,
-                    token,
-                    scope: "site",
-                    $"sites/{Uri.EscapeDataString(options.SiteId)}/permissions",
-                    cancellationToken).ConfigureAwait(false));
-            }
-
-            if (list.Outcome == PermissionStateOutcome.Missing)
-            {
-                assignmentOutcomes.Add(await ApplyAssignmentAsync(
-                    organizationKey,
-                    options,
-                    token,
-                    scope: "list",
-                    $"sites/{Uri.EscapeDataString(options.SiteId)}/lists/{Uri.EscapeDataString(options.ListId)}/permissions",
-                    cancellationToken).ConfigureAwait(false));
-            }
-
-            var finalSite = await ProbeSiteAsync(organizationKey, options, token, cancellationToken).ConfigureAwait(false);
-            var finalList = await ProbeListAsync(organizationKey, options, token, cancellationToken).ConfigureAwait(false);
-            results[0] = finalSite;
-            results[1] = finalList;
-
-            var assignmentOutcome = BuildAssignmentOutcome(site, list, finalSite, finalList, assignmentOutcomes);
-            results.Add(assignmentOutcome);
+            // Assignment is manual — we only validate, never assign.
+            // The caller should grant permissions via SharePoint UI or PowerShell per the runbook.
+            results.Add(new PermissionStateResult(
+                "assignment",
+                PermissionStateOutcome.Partial,
+                "Permission assignment is manual (SharePoint UI or PowerShell). See deployment-runbook.md step 1b."));
         }
 
         await _statusStore.RecordPermissionAsync(
@@ -198,124 +175,6 @@ public sealed class GraphPermissionValidator : IPermissionValidator, IAggregateP
             .GroupBy(target => target.ListId, StringComparer.OrdinalIgnoreCase)
             .Select(group => group.First())
             .ToArray();
-    }
-
-    private async Task<PermissionStateResult> ApplyAssignmentAsync(
-        string organizationKey,
-        SharePointListOptions options,
-        string token,
-        string scope,
-        string requestUri,
-        CancellationToken cancellationToken)
-    {
-        var start = Stopwatch.GetTimestamp();
-        using var response = await TryAssignAsync(
-            options,
-            token,
-            requestUri,
-            cancellationToken).ConfigureAwait(false);
-
-        var errorCategory = GetErrorCategory(response.StatusCode);
-        var outcome = response.IsSuccessStatusCode
-            ? PermissionStateOutcome.Granted
-            : response.StatusCode == HttpStatusCode.NotFound
-                ? PermissionStateOutcome.Conflict
-                : PermissionStateOutcome.Partial;
-        var message = response.IsSuccessStatusCode
-            ? $"Assignment applied for {scope}."
-            : $"Assignment request failed for {scope} with {(int)response.StatusCode} ({response.ReasonPhrase}).";
-
-        await _diagnosticsEmitter.EmitAsync(
-            new DiagnosticsEvent(
-                "permissions.assign.scope",
-                organizationKey,
-                options.SiteId,
-                options.ListId,
-                scope,
-                Stopwatch.GetElapsedTime(start),
-                GetSeverity(outcome),
-                message,
-                errorCategory),
-            cancellationToken).ConfigureAwait(false);
-
-        return new PermissionStateResult(scope, outcome, message);
-    }
-
-    private async Task<HttpResponseMessage> TryAssignAsync(
-        SharePointListOptions options,
-        string token,
-        string requestUri,
-        CancellationToken cancellationToken)
-    {
-        var v2Payload = JsonSerializer.Serialize(
-            new
-            {
-                roles = new[] { "write" },
-                grantedToIdentitiesV2 = new[]
-                {
-                    new
-                    {
-                        application = new
-                        {
-                            id = options.ClientId,
-                            displayName = options.ClientId,
-                        },
-                    },
-                },
-            });
-
-        var v2Response = await PostPermissionAssignmentAsync(
-            options,
-            token,
-            requestUri,
-            v2Payload,
-            cancellationToken).ConfigureAwait(false);
-        if (v2Response.IsSuccessStatusCode ||
-            (v2Response.StatusCode != HttpStatusCode.BadRequest &&
-             v2Response.StatusCode != HttpStatusCode.UnprocessableEntity))
-        {
-            return v2Response;
-        }
-
-        v2Response.Dispose();
-        var legacyPayload = JsonSerializer.Serialize(
-            new
-            {
-                roles = new[] { "write" },
-                grantedToIdentities = new[]
-                {
-                    new
-                    {
-                        application = new
-                        {
-                            id = options.ClientId,
-                            displayName = options.ClientId,
-                        },
-                    },
-                },
-            });
-
-        return await PostPermissionAssignmentAsync(
-            options,
-            token,
-            requestUri,
-            legacyPayload,
-            cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task<HttpResponseMessage> PostPermissionAssignmentAsync(
-        SharePointListOptions options,
-        string token,
-        string requestUri,
-        string payload,
-        CancellationToken cancellationToken)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Post, BuildRequestUri(options.BaseUrl, requestUri));
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
-
-        var httpClient = _httpClientFactory.CreateClient("JamLabs.SharePoint.Lists.Graph");
-        return await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<PermissionStateResult> ProbeSiteAsync(
@@ -413,45 +272,6 @@ public sealed class GraphPermissionValidator : IPermissionValidator, IAggregateP
             cancellationToken).ConfigureAwait(false);
 
         return result;
-    }
-
-    private static PermissionStateResult BuildAssignmentOutcome(
-        PermissionStateResult initialSite,
-        PermissionStateResult initialList,
-        PermissionStateResult finalSite,
-        PermissionStateResult finalList,
-        IReadOnlyList<PermissionStateResult> assignmentAttempts)
-    {
-        if (initialSite.Outcome == PermissionStateOutcome.Granted &&
-            initialList.Outcome == PermissionStateOutcome.Granted)
-        {
-            return new PermissionStateResult(
-                "assignment",
-                PermissionStateOutcome.Granted,
-                "No assignment action required.");
-        }
-
-        if (finalSite.Outcome == PermissionStateOutcome.Granted &&
-            finalList.Outcome == PermissionStateOutcome.Granted)
-        {
-            return new PermissionStateResult(
-                "assignment",
-                PermissionStateOutcome.Granted,
-                "Assignment applied and validated.");
-        }
-
-        if (assignmentAttempts.Any(attempt => attempt.Outcome == PermissionStateOutcome.Conflict))
-        {
-            return new PermissionStateResult(
-                "assignment",
-                PermissionStateOutcome.Conflict,
-                "Assignment encountered target conflicts. Check site/list identifiers.");
-        }
-
-        return new PermissionStateResult(
-            "assignment",
-            PermissionStateOutcome.Partial,
-            "Assignment could not fully converge permission state.");
     }
 
     private static DiagnosticsSeverity GetSeverity(PermissionStateOutcome outcome) =>
